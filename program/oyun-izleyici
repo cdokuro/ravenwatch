@@ -18,7 +18,7 @@ import time
 import math
 from collections import deque
 
-APP_VERSION = "0.6.4"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
+APP_VERSION = "0.6.5"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
 
 def version_key(v):
     """Sürüm karşılaştırma anahtarı. 0.4.8'e (depo adı "ravenwatch" olunca) geçmeden önceki
@@ -61,6 +61,16 @@ if __name__ == "__main__" and "--toggle-dash" in sys.argv:
     try:
         os.makedirs(_d, exist_ok=True)
         open(os.path.join(_d, ".hud_dash"), "w").close()
+    except OSError:
+        pass
+    sys.exit(0)
+if __name__ == "__main__" and "--toggle-bench" in sys.argv:
+    # Test kaydı kısayolu (Linux: Ctrl+Alt+K) -> açık HUD testi başlatır / bitirip kaydeder
+    _d = (os.path.join(os.environ.get("LOCALAPPDATA", ""), "oyun-izleyici") if sys.platform.startswith("win")
+          else os.path.join(os.path.expanduser("~"), ".local", "share", "oyun-izleyici"))
+    try:
+        os.makedirs(_d, exist_ok=True)
+        open(os.path.join(_d, ".hud_bench"), "w").close()
     except OSError:
         pass
     sys.exit(0)
@@ -541,6 +551,145 @@ class SessionAccumulator:
         return acc
 
 
+class BenchRun:
+    """AltGr+K ile başlatılıp yine AltGr+K ile bitirilen kıyaslama testi (ör. iki ekran kartını karşılaştırmak için).
+    Yalnız başlat / bitir arasındaki satırları sayar; süren oturumun istatistiklerine dokunmaz."""
+
+    GAP_SEC = 3.0            # bundan uzun kare boşluğu (duraklatma, alt-tab, yükleme) test süresine girmez
+    MIN_SEC = 5.0
+    LOST_SEC = 15.0          # oyun bu kadar süre görünmezse test kendiliğinden kaydedilir
+    MAX_POINTS = 1800        # grafik noktası sınırı (uzun testlerde noktalar birleştirilir)
+    PANEL = (("gpu_c", "gpu_temp"), ("gpu_hs", "gpu_hotspot"), ("gpu_w", "gpu_watt"), ("gpu_load", "gpu_load"),
+             ("gpu_mhz", "gpu_mhz"), ("cpu_c", "cpu_temp"), ("cpu_w", "cpu_watt"), ("cpu_load", "cpu_load"),
+             ("vram_gb", "vram_used_mb"), ("ram_gb", "ram_used_gb"), ("fan", "fan_rpm"))
+
+    def __init__(self, t):
+        self.acc = SessionAccumulator(t._log_path or t.session.log_file)
+        self.game = t.session.game
+        self.start_ts = time.time()
+        self.sec = 0.0
+        self.lost_since = None
+        self._last_e = None
+        self._b = {}                                  # saniye -> {alan: [toplam, adet, maks]}
+        gpu = t.gpu.name()                            # makine.conf'taki elle yazılmış ad değil, takılı kart
+        phys = physical_ram_gb(t.ram_total_gb)
+        self.info = {
+            "gpu": gpu if gpu and gpu != "GPU" else t.gpu_name,
+            "cpu": t.cpu_name, "ram": f"{phys} GB" if phys else "",
+            "resolution": detect_display_mode() or t.display_mode or "",
+            "vram_total_gb": round((t.vram_total_mb or 0) / 1024.0, 1), "app": APP_VERSION,
+        }
+        self.info["driver"] = gpu_driver_version(self.info["gpu"])
+
+    def _put(self, key, v, sec):
+        if v is None:
+            return
+        c = self._b.setdefault(int(sec), {}).setdefault(key, [0.0, 0, v])
+        c[0] += v
+        c[1] += 1
+        c[2] = max(c[2], v)
+
+    def add_rows(self, rows):
+        """Satırlar toplu gelir ve aynı 'elapsed' değerini taşır: her grubu gerçek süresine yay."""
+        i = 0
+        while i < len(rows):
+            e = rows[i].get("elapsed") or 0.0
+            j = i
+            while j < len(rows) and (rows[j].get("elapsed") or 0.0) == e:
+                j += 1
+            n = j - i
+            d = (e / 1e9 - self._last_e) if self._last_e is not None else 0.0
+            if self._last_e is None or not (0.0 <= d <= self.GAP_SEC):   # ilk grup, duraklatma ya da yeni log
+                d = n * 0.1
+            self._last_e = e / 1e9
+            for k in range(i, j):
+                rec = rows[k]
+                sec = self.sec + d * (k - i) / n
+                self.acc.add(rec)
+                if SessionAccumulator.is_gameplay_frame(rec["fps"], rec.get("gpu_power"), rec.get("gpu_load")):
+                    self._put("fps", rec["fps"], sec)
+                    self._put("ft", rec.get("frametime"), sec)
+            self.sec += d
+            i = j
+
+    def add_panel(self, t):
+        self.acc.add_panel_sample(t)
+        for key, attr in self.PANEL:
+            v = getattr(t, attr, None)
+            if v is not None and key == "vram_gb":
+                v = v / 1024.0
+            if v is None or (v <= 0 and key not in ("fan", "gpu_load", "cpu_load")):
+                continue
+            self._put(key, float(v), self.sec)
+
+    def result(self):
+        res = self.acc.result()
+        if res is None or self.sec < self.MIN_SEC:
+            return None
+        res.pop("timeline", None)
+        step = max(1, math.ceil(self.sec / self.MAX_POINTS))
+        merged = {}
+        stats = {}
+        for sec, cells in self._b.items():
+            dst = merged.setdefault(sec // step, {})
+            for key, (s, n, mx) in cells.items():
+                for tgt in (dst, stats):
+                    c = tgt.setdefault(key, [0.0, 0, mx])
+                    c[0] += s
+                    c[1] += n
+                    c[2] = max(c[2], mx)
+        n_pts = max(merged) + 1 if merged else 0
+        series = {}
+        for key in ["fps", "ft"] + [k for k, _ in self.PANEL]:
+            if key in stats:
+                vals = [merged.get(i, {}).get(key) for i in range(n_pts)]
+                series[key] = [round(c[0] / c[1], 2) if c else None for c in vals]
+        res.update(self.info)
+        res.update({"game": self.game, "start_ts": self.start_ts, "duration_s": self.sec, "end_ts": time.time(),
+                    "step_s": step, "series": series,
+                    "avg": {k: round(c[0] / c[1], 2) for k, c in stats.items()},
+                    "max": {k: round(c[2], 2) for k, c in stats.items()}})
+        return res
+
+
+def gpu_driver_version(gpu_name):
+    """Takılı ekran kartının sürücü sürümü (AMD: Adrenalin, NVIDIA: 5 haneli sürüm). Bulunamazsa boş."""
+    if not IS_WIN:
+        m = re.search(r"Module\s+([\d.]+)", read_str("/proc/driver/nvidia/version"))
+        return m.group(1) if m else ""
+    best = ((), "")
+    try:
+        import winreg
+        root = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root) as k:
+            for i in range(winreg.QueryInfoKey(k)[0]):
+                sub = winreg.EnumKey(k, i)
+                if not sub.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(k, sub) as s:
+                        def val(name):
+                            try:
+                                return str(winreg.QueryValueEx(s, name)[0])
+                            except OSError:
+                                return ""
+                        if _short_gpu_name(val("DriverDesc")) != gpu_name:
+                            continue
+                        raw = val("DriverVersion")
+                        key = tuple(int(x) for x in re.findall(r"\d+", raw))   # eski sürücü kaydı kalmış olabilir
+                        label = val("RadeonSoftwareVersion") or raw
+                        if "NVIDIA" in val("ProviderName").upper():
+                            digits = raw.replace(".", "")[-5:]
+                            label = f"{digits[:3]}.{digits[3:]}" if len(digits) == 5 else raw
+                        if key > best[0]:
+                            best = (key, label)
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return best[1]
+
+
 class SessionStore:
     """Kalıcı kayıt: ~/.local/share/oyun-izleyici/oyunlar.db (+ günlük yedekler).
 
@@ -656,6 +805,12 @@ class SessionStore:
                     machine_id TEXT PRIMARY KEY, name TEXT, gpu TEXT, cpu TEXT, ram TEXT,
                     os TEXT, has_battery INTEGER
                 )""")
+            # Kıyaslama testleri (AltGr+K): değerler ve saniyelik grafik verisi data sütununda JSON
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS benchmarks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, machine_id TEXT NOT NULL, game TEXT NOT NULL,
+                    start_ts REAL, duration_s REAL, gpu TEXT, note TEXT, data TEXT NOT NULL
+                )""")
             if ver < 3:
                 self.db.execute("PRAGMA user_version=3")
             # Mevcut oturumlardaki birleşik oyun adlarını (ör. DOOMTHEDARKAGES) log dosya adından veya sözlükten düzelt
@@ -706,6 +861,40 @@ class SessionStore:
         self.changed_since_sync = True
         self.backup_if_needed(refresh=True)
         return cur.rowcount > 0
+
+    # --- kıyaslama testleri ---
+    def add_benchmark(self, res):
+        import json
+        with self.db:
+            cur = self.db.execute(
+                "INSERT INTO benchmarks (machine_id, game, start_ts, duration_s, gpu, data) VALUES (?, ?, ?, ?, ?, ?)",
+                (self.machine_id, res["game"], res["start_ts"], res["duration_s"], res.get("gpu"),
+                 json.dumps(res, separators=(",", ":"), ensure_ascii=False)))
+        try:
+            self.backup_if_needed(refresh=True)
+        except Exception as e:
+            print(f"[oyun-izleyici] yedek hatası: {e}", file=sys.stderr)
+        return cur.lastrowid
+
+    def benchmarks(self):
+        import json
+        out = []
+        for r in self.db.execute("SELECT * FROM benchmarks ORDER BY start_ts DESC"):
+            try:
+                out.append(dict(json.loads(r["data"]), id=r["id"], note=r["note"]))
+            except ValueError:
+                continue
+        return out
+
+    def set_benchmark_note(self, bench_id, note):
+        with self.db:
+            self.db.execute("UPDATE benchmarks SET note=? WHERE id=?", (note.strip() or None, bench_id))
+        self.backup_if_needed(refresh=True)
+
+    def delete_benchmark(self, bench_id):
+        self.backup_if_needed(force=True)        # silmeden önce taze yedek
+        with self.db:
+            self.db.execute("DELETE FROM benchmarks WHERE id=?", (bench_id,))
 
     def finish_orphans(self, existing_logs, live_log):
         """Log dosyası artık olmayan (ör. yeniden başlatma) yarım oturumları son ara kayıtla kapatır."""
@@ -3008,6 +3197,8 @@ class HardwareTelemetry:
     def __init__(self, store=None):
         self.store = store
         self.session = None
+        self.bench = None            # süren kıyaslama testi (AltGr+K)
+        self.bench_events = []       # kaydedilen / atılan testler: (sonuç ya da None, neden)
         self.finished_events = []
         self._last_scan = 0.0
         self._last_checkpoint = time.monotonic()
@@ -3264,6 +3455,60 @@ class HardwareTelemetry:
         except Exception as e:
             print(f"[oyun-izleyici] içe aktarma hatası: {e}", file=sys.stderr)
 
+    # --- kıyaslama testi (AltGr+K) ---
+    def bench_start(self):
+        """Testi başlat. Oyun algılanmamışsa False döner."""
+        if self.session is None or self.store is None:
+            return False
+        for rec in self._drain_rows():      # tuşa basmadan önceki kareler teste girmesin
+            pass
+        self.bench = BenchRun(self)
+        return True
+
+    def bench_stop(self, reason=""):
+        """Testi bitir ve kaydet; sonuç bench_events'e düşer (5 sn'den kısa test atılır)."""
+        if self.bench is None:
+            return
+        if self.session is not None and self.session.game == self.bench.game:
+            self._drain_rows()              # tuşa basılana kadarki son kareler
+        run, self.bench = self.bench, None
+        res = run.result()
+        if res is not None:
+            try:
+                res["id"] = self.store.add_benchmark(res)
+            except Exception as e:
+                print(f"[oyun-izleyici] test kayıt hatası: {e}", file=sys.stderr)
+                res, reason = None, f"kaydedilemedi: {e}"
+        else:
+            reason = "çok kısa (en az 5 sn oyun gerekli)"
+        self.bench_events.append((res, reason))
+
+    def _drain_rows(self):
+        """Logdaki yeni satırları oturuma ve süren teste işler."""
+        rows = self._read_new_rows()
+        for rec in rows:
+            self.session.add(rec)
+        if self.bench is not None and self.session.game == self.bench.game:
+            self.bench.add_rows(rows)
+        for rec in rows:
+            self.fps_hist.append((rec["fps"], rec["frametime"], rec.get("gpu_power"), rec.get("gpu_load")))
+            if rec.get("frametime"):
+                self.ft_hist.append(rec["frametime"])
+        return rows
+
+    def _bench_watch(self):
+        """Oyun kapandıysa testi kendiliğinden kaydet (AltGr+R kısa süre logu değiştirebilir: biraz bekle)."""
+        b = self.bench
+        if b is None:
+            return
+        if self.session is not None and self.session.game == b.game:
+            b.lost_since = None
+            return
+        now = time.monotonic()
+        b.lost_since = b.lost_since or now
+        if self.session is not None or now - b.lost_since >= b.LOST_SEC:
+            self.bench_stop("oyun kapandı")
+
     def _update_game(self):
         now_wall = time.time()
         cands = self._log_candidates()
@@ -3275,8 +3520,7 @@ class HardwareTelemetry:
             if mt is None:
                 self._finish_session()
             elif self._ended(self._log_path, mt, cands, now_wall):
-                for rec in self._read_new_rows():
-                    self.session.add(rec)
+                self._drain_rows()
                 self._finish_session()
 
         # Yeni oturum: en taze, yok sayılmayan log
@@ -3298,12 +3542,7 @@ class HardwareTelemetry:
         if self._log_path is None:
             return
 
-        rows = self._read_new_rows()
-        for rec in rows:
-            self.session.add(rec)
-            self.fps_hist.append((rec["fps"], rec["frametime"], rec.get("gpu_power"), rec.get("gpu_load")))
-            if rec.get("frametime"):
-                self.ft_hist.append(rec["frametime"])
+        self._drain_rows()
         self.stutters = self.session.stutters if self.session else 0
 
         if self.capture is not None:
@@ -3330,6 +3569,8 @@ class HardwareTelemetry:
             return
 
         self.session.add_panel_sample(self)
+        if self.bench is not None and self.session.game == self.bench.game:
+            self.bench.add_panel(self)
         recent = list(self.fps_hist)[-5:]  # son ~0.5 sn
         self.fps = int(round(sum(r[0] for r in recent) / len(recent)))
         self.frametime_ms = recent[-1][1]
@@ -3418,6 +3659,7 @@ class HardwareTelemetry:
 
         # 4. Aktif oyun + FPS / 1% Low / Avg / Frametime + oturum kaydı (MangoHud logundan)
         self._update_game()
+        self._bench_watch()
 
 
 # =============================================================================
@@ -4105,6 +4347,299 @@ class CompareBarWidget(QWidget):
         p.end()
 
 
+def bench_fps_per_watt(b):
+    w = b.get("gpu_w_avg")
+    return b["avg_fps"] / w if w and w > 5 else None
+
+
+class BenchCompareWindow(QWidget):
+    """İki kıyaslama testinin grafikli karşılaştırması: üst üste zaman grafikleri + değer çubukları."""
+
+    SERIES = (("fps", "FPS", ""), ("ft", "Kare süresi", "ms"), ("gpu_c", "GPU sıcaklığı", "°C"),
+              ("gpu_hs", "GPU Hot Spot", "°C"), ("gpu_w", "GPU gücü", "W"), ("gpu_load", "GPU yükü", "%"),
+              ("gpu_mhz", "GPU saati", "MHz"), ("fan", "GPU fanı", "RPM"), ("vram_gb", "VRAM", "GB"),
+              ("cpu_c", "CPU sıcaklığı", "°C"), ("cpu_w", "CPU gücü", "W"), ("cpu_load", "CPU yükü", "%"),
+              ("ram_gb", "RAM", "GB"))
+    # (başlık, değer, ondalık, birim, iyi yön: +1 yüksek / -1 düşük / 0 yorumsuz)
+    METRICS = (
+        ("Ortalama FPS", lambda b: b.get("avg_fps"), 0, "", 1),
+        ("%1 Low", lambda b: b.get("low1"), 0, "", 1),
+        ("%0,1 Low", lambda b: b.get("low01"), 0, "", 1),
+        ("Kare süresi", lambda b: b.get("avg_ft"), 1, " ms", -1),
+        ("Takılma / dk", lambda b: (b.get("stutters") or 0) * 60.0 / max(1.0, b["duration_s"]), 1, "", -1),
+        ("FPS / Watt", bench_fps_per_watt, 2, "", 1),
+        ("GPU gücü", lambda b: b.get("gpu_w_avg"), 0, " W", -1),
+        ("GPU sıcaklığı", lambda b: b.get("gpu_temp_avg"), 0, " °C", -1),
+        ("Hot Spot (en yüksek)", lambda b: b.get("gpu_hotspot_max"), 0, " °C", -1),
+        ("GPU yükü", lambda b: b.get("avg", {}).get("gpu_load"), 0, " %", 0),
+        ("GPU saati", lambda b: b.get("avg", {}).get("gpu_mhz"), 0, " MHz", 0),
+        ("VRAM (en yüksek)", lambda b: (b["vram_max_mb"] / 1024.0) if b.get("vram_max_mb") else None, 1, " GB", 0),
+        ("CPU yükü", lambda b: b.get("avg", {}).get("cpu_load"), 0, " %", 0),
+        ("CPU sıcaklığı", lambda b: b.get("cpu_temp_avg"), 0, " °C", -1),
+    )
+
+    def __init__(self, a, b, theme="klasik", accent_hex="#40ff70"):
+        from PySide6.QtWidgets import QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QPushButton
+        super().__init__()
+        self.a, self.b = a, b
+        self.theme, self.accent_hex = theme, accent_hex
+        self.setWindowTitle("Raven Watch — Test Karşılaştırma")
+        self.setStyleSheet(build_history_style(theme, accent_hex))
+        self.resize(1320, 860)
+        self.setMinimumSize(1060, 760)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 12, 16, 14)
+        bar = QHBoxLayout()
+        title = QLabel("TEST KARŞILAŞTIRMA")
+        title.setObjectName("title")
+        bar.addWidget(title)
+        bar.addStretch(1)
+        bar.addWidget(QLabel("Alttaki grafik:"))
+        self.metric_combo = QComboBox()
+        for key, name, _u in self.SERIES[1:]:
+            if key in a.get("series", {}) or key in b.get("series", {}):
+                self.metric_combo.addItem(name, key)
+        bar.addWidget(self.metric_combo)
+        swap = QPushButton("⇄ A ile B'yi değiştir")
+        swap.clicked.connect(self._swap)
+        bar.addWidget(swap)
+        root.addLayout(bar)
+        self.canvas = _BenchCanvas(self)
+        self.metric_combo.currentIndexChanged.connect(lambda _i: self.canvas.update())
+        root.addWidget(self.canvas, 1)
+
+    def _swap(self):
+        self.a, self.b = self.b, self.a
+        self.canvas.update()
+
+    def warnings(self):
+        """Karşılaştırmayı adil olmaktan çıkarabilecek farklar."""
+        a, b, out = self.a, self.b, []
+        if a["game"] != b["game"]:
+            out.append("oyunlar farklı")
+        if a.get("resolution") and b.get("resolution") and a["resolution"] != b["resolution"]:
+            out.append(f"ekran modu farklı ({a['resolution']} / {b['resolution']})")
+        if a.get("cpu") != b.get("cpu"):
+            out.append("işlemci farklı")
+        if a.get("ram") != b.get("ram"):
+            out.append("RAM miktarı farklı")
+        lo, hi = sorted((a["duration_s"], b["duration_s"]))
+        if hi > lo * 1.25 and hi - lo > 5:
+            out.append(f"süreler farklı ({fmt_test_time(a['duration_s'])} / {fmt_test_time(b['duration_s'])})")
+        return out
+
+
+def fmt_test_time(sec):
+    sec = int(round(sec or 0))
+    h, m, s = sec // 3600, sec // 60 % 60, sec % 60
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+class _BenchCanvas(QWidget):
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.mx = None
+        self.plots = []
+        self.setMouseTracking(True)
+
+    def mouseMoveEvent(self, e):
+        self.mx = e.position()
+        self.update()
+
+    def leaveEvent(self, _e):
+        self.mx = None
+        self.update()
+
+    def _t(self, p, r, txt, size, col, align="l", weight=QFont.Weight.Bold):
+        p.setFont(make_font(size, weight))
+        p.setPen(QColor(col))
+        al = {"l": Qt.AlignmentFlag.AlignLeft, "r": Qt.AlignmentFlag.AlignRight,
+              "c": Qt.AlignmentFlag.AlignHCenter}[align] | Qt.AlignmentFlag.AlignVCenter
+        p.drawText(r, al, p.fontMetrics().elidedText(txt, Qt.TextElideMode.ElideRight, int(r.width())))
+
+    def _box(self, p, r):
+        p.setPen(QPen(QColor(self.pal["border_strong"]), 1))
+        p.setBrush(QColor(self.pal["surface"]))
+        p.drawRoundedRect(r, 8, 8)
+
+    def paintEvent(self, _ev):
+        win = self.win
+        a, b = win.a, win.b
+        self.pal = pal = theme_palette(win.theme, win.accent_hex)
+        ca = QColor(pal["accent"])
+        cb = secondary_accent(ca)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        W, H = float(self.width()), float(self.height())
+        half = (W - 12) / 2
+        # test kartları
+        for x, tag, d, col in ((0.5, "A", a, ca), (half + 12, "B", b, cb)):
+            r = QRectF(x, 0.5, half - 1, 92)
+            self._box(p, r)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(x + 12, 14, 6, 64), 3, 3)
+            self._t(p, QRectF(x + 30, 8, half - 46, 28), f"{tag} · {d.get('gpu') or 'Ekran kartı bilinmiyor'}", 15,
+                    pal["text"], weight=QFont.Weight.Black)
+            l2 = " · ".join(x_ for x_ in (d["game"], _date(d["start_ts"]), f"süre {fmt_test_time(d['duration_s'])}") if x_)
+            l3 = " · ".join(x_ for x_ in (
+                f"sürücü {d['driver']}" if d.get("driver") else "", d.get("cpu"), d.get("ram"), d.get("resolution")) if x_)
+            self._t(p, QRectF(x + 30, 36, half - 46, 18), l2, 9, pal["text"])
+            self._t(p, QRectF(x + 30, 54, half - 46, 18), l3, 9, pal["text_dim"])
+            self._t(p, QRectF(x + 30, 71, half - 46, 18), f"Not: {d['note']}" if d.get("note") else "Not yok", 9,
+                    pal["text_dim"])
+        # tek cümlelik sonuç + adillik uyarısı
+        y = 100.0
+        diff = (b["avg_fps"] / a["avg_fps"] - 1) * 100 if a["avg_fps"] else 0.0
+        if abs(diff) < 1.0:
+            verdict = "Ortalama FPS'te belirgin fark yok (%1'den az)"
+        else:
+            verdict = (f"B ({b.get('gpu') or '?'}), A'ya ({a.get('gpu') or '?'}) göre ortalamada "
+                       f"%{abs(diff):.0f} daha {'hızlı' if diff > 0 else 'yavaş'}")
+        self._t(p, QRectF(4, y, W - 8, 28), verdict, 14, pal["text"], "c", QFont.Weight.Black)
+        y += 30
+        warn = win.warnings()
+        if warn:
+            self._t(p, QRectF(4, y, W - 8, 20), "⚠ Karşılaştırma adil olmayabilir: " + ", ".join(warn), 10, "#fdbc4b", "c")
+            y += 24
+        y += 4
+        lw = W * 0.60
+        ch = (H - y - 12) / 2
+        self.plots = []
+        self._chart(p, QRectF(0.5, y, lw - 12, ch), "fps", ca, cb)
+        self._chart(p, QRectF(0.5, y + ch + 12, lw - 12, ch - 1), win.metric_combo.currentData(), ca, cb)
+        self._metrics(p, QRectF(lw + 0.5, y, W - lw - 1.5, H - y - 1), ca, cb)
+        p.end()
+
+    @staticmethod
+    def _smooth(vals, step, width_px):
+        """Uzun testte piksel başına birden çok nokta düşmesin: komşu noktaların ortalaması."""
+        k = max(1, math.ceil(len(vals) / max(60.0, width_px / 3.0)))
+        if k == 1:
+            return vals, step
+        out = []
+        for i in range(0, len(vals), k):
+            g = [v for v in vals[i:i + k] if v is not None]
+            out.append(sum(g) / len(g) if g else None)
+        return out, step * k
+
+    def _chart(self, p, r, key, ca, cb):
+        pal, a, b = self.pal, self.win.a, self.win.b
+        self._box(p, r)
+        name, unit = next(((n, u) for k, n, u in BenchCompareWindow.SERIES if k == key), ("", ""))
+        self._t(p, QRectF(r.x() + 14, r.y() + 8, 260, 20), name + (f" ({unit})" if unit else ""), 11, pal["text"],
+                weight=QFont.Weight.Black)
+        g = QRectF(r.x() + 58, r.y() + 36, r.width() - 76, r.height() - 64)
+        data = []
+        for d, col in ((a, ca), (b, cb)):
+            vals = d.get("series", {}).get(key) or []
+            data.append(self._smooth(vals, d.get("step_s", 1), g.width()) + (col,))
+        allv = [v for vals, _s, _c in data for v in vals if v is not None]
+        if not allv:
+            self._t(p, g, "Bu değer iki testte de kaydedilmemiş", 11, pal["text_dim"], "c")
+            return
+        # açıklama: renkli çizgi + metin rengiyle ad (kimlik yalnız renge kalmasın)
+        lx = r.right() - 14
+        for tag, d, col in (("B", b, cb), ("A", a, ca)):
+            txt = f"{tag} · {d.get('gpu') or '?'}"
+            p.setFont(make_font(9, QFont.Weight.Bold))
+            tw = min(p.fontMetrics().horizontalAdvance(txt) + 6, 170)
+            self._t(p, QRectF(lx - tw, r.y() + 8, tw, 20), txt, 9, pal["text"])
+            p.setPen(QPen(col, 3))
+            p.drawLine(QPointF(lx - tw - 24, r.y() + 18), QPointF(lx - tw - 6, r.y() + 18))
+            lx -= tw + 44
+        raw = max(allv) * 1.08 or 1.0
+        mag = 10 ** math.floor(math.log10(max(raw / 4, 0.001)))
+        tick = next(m * mag for m in (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10) if m * mag * 4 >= raw)
+        top = tick * 4
+        dur = max(len(vals) * st for vals, st, _c in data)
+        dur = max(dur, 1)
+        for k in range(5):
+            yy = g.bottom() - g.height() * k / 4
+            p.setPen(QPen(QColor(pal["border"]), 1))
+            p.drawLine(QPointF(g.x(), yy), QPointF(g.right(), yy))
+            v = tick * k
+            self._t(p, QRectF(r.x() + 4, yy - 8, 46, 16), f"{v:.0f}" if tick >= 1 and tick % 1 == 0 else f"{v:.1f}", 8,
+                    pal["text_dim"], "r")
+            self._t(p, QRectF(g.x() + g.width() * k / 4 - (0 if k == 0 else 30 if k < 4 else 60), g.bottom() + 5, 60, 16),
+                    fmt_test_time(dur * k / 4), 8, pal["text_dim"], "l" if k == 0 else "c" if k < 4 else "r")
+        pt = lambda i, st, v: QPointF(g.x() + g.width() * min(1.0, (i + 0.5) * st / dur),
+                                      g.bottom() - g.height() * min(1.0, v / top))
+        for vals, st, col in data:
+            path, pen_down = QPainterPath(), False
+            for i, v in enumerate(vals):
+                if v is None:
+                    pen_down = False
+                    continue
+                q = pt(i, st, v)
+                path.lineTo(q) if pen_down else path.moveTo(q)
+                pen_down = True
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(col, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.drawPath(path)
+        # fare: iki grafikte de aynı andaki değerler
+        if self.mx is not None and g.left() <= self.mx.x() <= g.right():
+            sec = (self.mx.x() - g.x()) / g.width() * dur
+            p.setPen(QPen(QColor(pal["text_dim"]), 1, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(self.mx.x(), g.y()), QPointF(self.mx.x(), g.bottom()))
+            lines = []
+            for (vals, st, col), tag in zip(data, "AB"):
+                i = int(sec / st)
+                v = vals[i] if i < len(vals) else None
+                if v is not None:
+                    p.setPen(QPen(QColor(pal["surface"]), 2))
+                    p.setBrush(col)
+                    p.drawEllipse(pt(i, st, v), 5, 5)
+                lines.append((f"{tag}: {v:.{0 if v >= 100 else 1}f} {unit}".rstrip() if v is not None else f"{tag}: —", col))
+            bx = self.mx.x() + 14 if self.mx.x() + 146 < g.right() else self.mx.x() - 146
+            box = QRectF(bx, g.y() + 6, 132, 62)
+            p.setPen(QPen(QColor(pal["border_strong"]), 1))
+            p.setBrush(QColor(pal["surface_hi"]))
+            p.drawRoundedRect(box, 6, 6)
+            self._t(p, QRectF(bx + 10, box.y() + 4, 112, 16), fmt_test_time(sec), 8, pal["text_dim"])
+            for k, (txt, col) in enumerate(lines):
+                p.setPen(QPen(col, 3))
+                p.drawLine(QPointF(bx + 10, box.y() + 30 + k * 18), QPointF(bx + 22, box.y() + 30 + k * 18))
+                self._t(p, QRectF(bx + 28, box.y() + 21 + k * 18, 100, 18), txt, 9, pal["text"])
+
+    def _metrics(self, p, r, ca, cb):
+        pal, a, b = self.pal, self.win.a, self.win.b
+        self._box(p, r)
+        self._t(p, QRectF(r.x() + 14, r.y() + 8, r.width() - 28, 20), "Değerler", 11, pal["text"],
+                weight=QFont.Weight.Black)
+        self._t(p, QRectF(r.x() + 14, r.y() + 8, r.width() - 28, 20), "B'nin A'ya göre farkı", 9, pal["text_dim"], "r")
+        rows = [(n, f(a), f(b), dec, u, good) for n, f, dec, u, good in BenchCompareWindow.METRICS]
+        rows = [x for x in rows if x[1] is not None or x[2] is not None]
+        rh = (r.height() - 42) / max(1, len(rows))
+        val_w, dif_w = 78.0, 70.0
+        bx = r.x() + 148
+        bw = r.right() - bx - val_w - dif_w - 14
+        for i, (n, va, vb, dec, unit, good) in enumerate(rows):
+            y = r.y() + 34 + i * rh
+            self._t(p, QRectF(r.x() + 14, y, 130, rh), n, 9, pal["text"])
+            mx = max(va or 0, vb or 0) or 1.0
+            bh = min(10.0, (rh - 10) / 2)
+            for k, (v, col) in enumerate(((va, ca), (vb, cb))):
+                yy = y + rh / 2 + (-bh - 1 if k == 0 else 1)
+                if v:
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(col)
+                    p.drawRoundedRect(QRectF(bx, yy, max(3.0, bw * v / mx), bh), 3, 3)
+                self._t(p, QRectF(bx + bw + 4, y + rh / 2 + (-17 if k == 0 else 0), val_w - 4, 17),
+                        _num(v, dec, unit), 9, pal["text"], "r")
+            txt, col = "—", pal["text_dim"]
+            if va and vb is not None:
+                d = (vb / va - 1) * 100
+                if abs(d) < 0.5 or _num(va, dec) == _num(vb, dec):
+                    txt = "aynı"
+                else:
+                    txt = f"{'▲' if d > 0 else '▼'} %{abs(d):.0f}"
+                    if good and abs(d) >= 1:
+                        col = pal["pos_text"] if d * good > 0 else pal["neg_text"]
+            self._t(p, QRectF(r.right() - dif_w - 8, y, dif_w, rh), txt, 10, col, "r")
+
+
 class HistoryWindow(QWidget):
     def __init__(self, store, sync=None, theme="klasik", accent_hex="#40ff70", default_tab="summary"):
         from PySide6.QtWidgets import (QVBoxLayout, QHBoxLayout, QLabel, QTabWidget, QTableWidget,
@@ -4317,6 +4852,42 @@ class HistoryWindow(QWidget):
             w.currentIndexChanged.connect(self._fill_compare)
         self.cmp_ac.toggled.connect(self._fill_compare)
 
+        # --- Testler: AltGr+K kayıtları ve grafikli karşılaştırma ---
+        self._bench_page = QWidget()
+        bv = QVBoxLayout(self._bench_page)
+        bv.setContentsMargins(8, 10, 8, 8)
+        bf = QHBoxLayout()
+        bf.addWidget(QLabel("Oyun:"))
+        self.bench_combo = QComboBox()
+        self.bench_combo.currentIndexChanged.connect(self._fill_benches)
+        bf.addWidget(self.bench_combo)
+        bf.addStretch(1)
+        self.b_bench_del = QPushButton("İşaretli Testleri Sil")
+        self.b_bench_del.setObjectName("danger")
+        self.b_bench_del.clicked.connect(self._delete_benches)
+        bf.addWidget(self.b_bench_del)
+        self.b_bench_cmp = QPushButton("📊 Grafikle Karşılaştır")
+        self.b_bench_cmp.setObjectName("primary")
+        self.b_bench_cmp.clicked.connect(self._compare_benches)
+        bf.addWidget(self.b_bench_cmp)
+        bv.addLayout(bf)
+        self.bench_lbl = QLabel()
+        self.bench_lbl.setObjectName("gameSummary")
+        self.bench_lbl.setWordWrap(True)
+        bv.addWidget(self.bench_lbl)
+        self.BENCH_COLS = ["Seç", "Tarih", "Oyun", "Ekran Kartı", "Süre", "Ort. FPS", "1% Low", "0.1% Low",
+                           "GPU °C ort/maks", "GPU W", "FPS/W", "Not"]
+        self.bench_tbl = QTableWidget(0, len(self.BENCH_COLS))
+        self.bench_tbl.setHorizontalHeaderLabels(self.BENCH_COLS)
+        self.bench_tbl.cellClicked.connect(self._toggle_bench_row)
+        self.bench_tbl.cellDoubleClicked.connect(self._edit_bench_note)
+        self.bench_tbl.itemChanged.connect(self._on_bench_check)
+        bv.addWidget(self.bench_tbl, 1)
+        self._bench_rows = {}
+        self._bench_sel = []          # işaretli test kimlikleri (en çok 2, işaretlenme sırasıyla)
+        self._bench_win = None
+        self.tabs.addTab(self._bench_page, "🧪 Testler")
+
         # --- Sekme 4: Uygulamalar & Web Siteleri ---
         self._apps_web_page = QWidget()
         aw_v = QVBoxLayout(self._apps_web_page)
@@ -4388,7 +4959,7 @@ class HistoryWindow(QWidget):
         self.tabs.addTab(self._res_page, "🧠 RAM & GPU Tüketimi")
 
         for tbl in (self.games_tbl, self.sess_tbl, self.cmp_tbl, self.sum_top_tbl, self.sum_evt_tbl,
-                    self.apps_tbl, self.web_tbl, self.evt_tbl, self.res_tbl):
+                    self.apps_tbl, self.web_tbl, self.evt_tbl, self.res_tbl, self.bench_tbl):
             tbl.horizontalHeader().sectionClicked.connect(lambda _c, t=tbl: setattr(t, "_user_sorted", True))
             tbl.setAlternatingRowColors(True)
             tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -4401,6 +4972,7 @@ class HistoryWindow(QWidget):
         self.sess_tbl.horizontalHeader().setSectionResizeMode(len(self.SESS_COLS) - 1, QHeaderView.ResizeMode.Stretch)
         self.cmp_tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         self.cmp_tbl.setColumnWidth(0, 200)
+        self.bench_tbl.horizontalHeader().setSectionResizeMode(len(self.BENCH_COLS) - 1, QHeaderView.ResizeMode.Stretch)
         self.sum_top_tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.sum_evt_tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.apps_tbl.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
@@ -4598,6 +5170,7 @@ class HistoryWindow(QWidget):
                           [(g, g) for g in sorted(r["game"] for r in games)], keep=True)
         self._fill_sessions()
         self._fill_compare()
+        self._fill_benches()
         self._fill_pc_activity()
 
         if self.sync is not None:
@@ -4762,6 +5335,111 @@ class HistoryWindow(QWidget):
             f"{len(rows)} ortak oyun ({only} oyun sadece birinde oynanmış). Süre ağırlıklı ortalamalar. "
             "Karşılaştırma ancak iki PC'de aynı çözünürlük ve grafik ayarıyla oynandıysa adildir; "
             "oturumlara not ekleyerek ayarları kaydedebilirsin.")
+
+    # --- kıyaslama testleri ---
+    def open_benches(self):
+        self.tabs.setCurrentWidget(self._bench_page)
+
+    def _fill_benches(self, *_):
+        all_rows = self.store.benchmarks()
+        self._reset_combo(self.bench_combo, [("Tüm oyunlar", None)] +
+                          [(g, g) for g in sorted({b["game"] for b in all_rows})], keep=True)
+        game = self.bench_combo.currentData()
+        self._bench_rows = {b["id"]: b for b in all_rows if game is None or b["game"] == game}
+        self._bench_sel = [i for i in self._bench_sel if i in self._bench_rows]
+        I = self._item
+        rows = []
+        for b in self._bench_rows.values():
+            chk = I("", b["id"], align_right=False)
+            chk.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
+            chk.setCheckState(Qt.CheckState.Checked if b["id"] in self._bench_sel else Qt.CheckState.Unchecked)
+            fpw = bench_fps_per_watt(b)
+            rows.append([
+                chk,
+                I(_date(b["start_ts"]), b["start_ts"], align_right=False),
+                I(b["game"], b["game"], align_right=False),
+                I(b.get("gpu") or "—", b.get("gpu") or "", align_right=False),
+                I(fmt_test_time(b["duration_s"]), b["duration_s"]),
+                I(_num(b["avg_fps"]), b["avg_fps"]), I(_num(b["low1"]), b["low1"]), I(_num(b["low01"]), b["low01"]),
+                I(f"{_num(b.get('gpu_temp_avg'))} / {_num(b.get('gpu_temp_max'))}", b.get("gpu_temp_avg")),
+                I(_num(b.get("gpu_w_avg")), b.get("gpu_w_avg")), I(_num(fpw, 2), fpw),
+                I(b.get("note") or "", b.get("note") or "", align_right=False),
+            ])
+        self.bench_tbl.blockSignals(True)
+        self._fill_table(self.bench_tbl, rows, (1, Qt.SortOrder.DescendingOrder))
+        self.bench_tbl.blockSignals(False)
+        self._update_bench_buttons()
+
+    def _update_bench_buttons(self):
+        n = len(self._bench_sel)
+        self.b_bench_cmp.setEnabled(n == 2)
+        self.b_bench_del.setEnabled(n > 0)
+        key = "AltGr+K" if IS_WIN else "Ctrl+Alt+K"
+        if not self._bench_rows:
+            self.bench_lbl.setText(f"Henüz test yok. Oyundayken {key} testi başlatır, tekrar {key} bitirip kaydeder. "
+                                   "Sonra ekran kartını değiştirip aynı sahnede yeni bir test al.")
+        elif n == 2:
+            self.bench_lbl.setText("İki test işaretli: “Grafikle Karşılaştır” düğmesine bas.")
+        else:
+            self.bench_lbl.setText(("Karşılaştırmak için iki test işaretle" if n == 0 else "Bir test daha işaretle") +
+                                   ". Grafik ayarlarını yazmak için 'Not' hücresine çift tıkla "
+                                   "(ör. 1440p Ultra, FSR kapalı).")
+
+    def _bench_id(self, row):
+        it = self.bench_tbl.item(row, 0)
+        return it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+
+    def _toggle_bench_row(self, row, col):
+        if col in (0, len(self.BENCH_COLS) - 1):      # kutunun kendisi zaten değişir; Not çift tık içindir
+            return
+        it = self.bench_tbl.item(row, 0)
+        it.setCheckState(Qt.CheckState.Unchecked if it.checkState() == Qt.CheckState.Checked else Qt.CheckState.Checked)
+
+    def _on_bench_check(self, item):
+        if item.column() != 0:
+            return
+        bid = item.data(Qt.ItemDataRole.UserRole)
+        self._bench_sel = [i for i in self._bench_sel if i != bid]
+        if item.checkState() == Qt.CheckState.Checked:
+            self._bench_sel = (self._bench_sel + [bid])[-2:]      # üçüncü işaret en eskisini kaldırır
+        self.bench_tbl.blockSignals(True)
+        for r in range(self.bench_tbl.rowCount()):
+            self.bench_tbl.item(r, 0).setCheckState(
+                Qt.CheckState.Checked if self._bench_id(r) in self._bench_sel else Qt.CheckState.Unchecked)
+        self.bench_tbl.blockSignals(False)
+        self._update_bench_buttons()
+
+    def _edit_bench_note(self, row, col):
+        from PySide6.QtWidgets import QInputDialog
+        if col != len(self.BENCH_COLS) - 1:
+            return
+        bid = self._bench_id(row)
+        text, ok = QInputDialog.getText(self, "Test Notu", "Not (ör. 1440p Ultra, FSR kapalı):",
+                                        text=self._bench_rows[bid].get("note") or "")
+        if ok:
+            self.store.set_benchmark_note(bid, text)
+            self._fill_benches()
+
+    def _delete_benches(self):
+        from PySide6.QtWidgets import QMessageBox
+        sel = [self._bench_rows[i] for i in self._bench_sel]
+        if not sel:
+            return
+        names = "\n".join(f"• {b['game']} · {b.get('gpu') or '—'} · {_date(b['start_ts'])}" for b in sel)
+        if QMessageBox.question(self, "Testi Sil", f"Silinsin mi?\n\n{names}\n\nSilmeden önce yedek alınır."
+                                ) == QMessageBox.StandardButton.Yes:
+            for b in sel:
+                self.store.delete_benchmark(b["id"])
+            self._fill_benches()
+
+    def _compare_benches(self):
+        if len(self._bench_sel) != 2:
+            return
+        a, b = sorted((self._bench_rows[i] for i in self._bench_sel), key=lambda x: x["start_ts"])   # A = eski test
+        self._bench_win = BenchCompareWindow(a, b, self.theme, self.accent_hex)
+        self._bench_win.show()
+        self._bench_win.raise_()
+        self._bench_win.activateWindow()
 
     def _open_game_sessions(self, row, _col):
         it = self.games_tbl.item(row, 0)
@@ -5193,7 +5871,8 @@ def show_shortcuts_guide(parent=None, accent_hex="#40ff70", theme="klasik"):
       <p><b style="color:{acc};">🎮 OYUN İÇİ KISAYOLLAR</b><br>
       • <b>{"AltGr + R" if IS_WIN else "Ctrl + Alt + R"}:</b> Oyunu yeniden algılar ve 2,5 sn sonra FPS ölçümünü sıfırdan başlatır (menüdeki FPS istatistiklere girmez).<br>
       • <b>{"AltGr + D" if IS_WIN else "Ctrl + Alt + D"}:</b> Tam ekran panoyu açar; arkada kaldıysa öne getirir, öndeyse kapatır.<br>
-      • <b>Ctrl + Shift + R:</b> HUD panelini açar / kapatır.{"" if IS_WIN else "<br><i>KDE kısayolları <code>kur.sh</code> ile kurulur; başka masaüstlerinde <code>oyun-izleyici --reset-stats</code>, <code>--toggle-dash</code> ve <code>--toggle-hud</code> komutlarını bir kısayola bağlayabilirsin.</i>"}</p>
+      • <b>{"AltGr + K" if IS_WIN else "Ctrl + Alt + K"}:</b> Test kaydını başlatır; tekrar basınca bitirip kaydeder. İki testi (ör. iki ekran kartı) <i>Oyun Geçmişi → Testler</i> sekmesinde grafikle karşılaştırabilirsin.<br>
+      • <b>Ctrl + Shift + R:</b> HUD panelini açar / kapatır.{"" if IS_WIN else "<br><i>KDE kısayolları <code>kur.sh</code> ile kurulur; başka masaüstlerinde <code>oyun-izleyici --reset-stats</code>, <code>--toggle-dash</code>, <code>--toggle-bench</code> ve <code>--toggle-hud</code> komutlarını bir kısayola bağlayabilirsin.</i>"}</p>
       <p><b style="color:{acc};">🖥️ TAM EKRAN PANO</b><br>
       • <b>Görev çubuğunda ve Alt+Tab'da görünmez:</b> {"AltGr + D" if IS_WIN else "Ctrl + Alt + D"} ya da sağ tık menüsüyle açılır.<br>
       • <b>F11 veya sağ üstteki pencere düğmesi:</b> Tam ekran ↔ boyutlandırılabilir pencere. Pencerede başlıktan sürükle, kenarlardan boyutlandır.<br>
@@ -5390,6 +6069,7 @@ class HudWindow(QWidget):
     RESET_DELAY_MS = 2500
     HOTKEY_RESET_ID = 0x5253     # Ctrl+Alt+R (AltGr+R)
     HOTKEY_DASH_ID = 0x5244      # Ctrl+Alt+D (AltGr+D): tam ekran panoyu aç / öne getir / kapat
+    HOTKEY_BENCH_ID = 0x524B     # Ctrl+Alt+K (AltGr+K): test kaydını başlat / bitirip kaydet
 
     def schedule_stats_reset(self):
         """2,5 sn sonra ölçümü sıfırla: menüden oyuna geçmek için zaman tanır."""
@@ -5425,6 +6105,9 @@ class HudWindow(QWidget):
                             if msg.message == 0x0312 and msg.wParam == HudWindow.HOTKEY_DASH_ID:
                                 QTimer.singleShot(0, hud.dash_hotkey)
                                 return True, 0
+                            if msg.message == 0x0312 and msg.wParam == HudWindow.HOTKEY_BENCH_ID:
+                                QTimer.singleShot(0, hud.toggle_bench)
+                                return True, 0
                     except Exception:
                         pass
                     return False, 0
@@ -5435,11 +6118,55 @@ class HudWindow(QWidget):
             # MOD_ALT (1) | MOD_CONTROL (2) | MOD_NOREPEAT (0x4000), VK_R; hwnd=NULL -> bu iş parçacığının kuyruğu
             ok = u32.RegisterHotKey(None, self.HOTKEY_RESET_ID, 0x0001 | 0x0002 | 0x4000, 0x52)
             ok_d = u32.RegisterHotKey(None, self.HOTKEY_DASH_ID, 0x0001 | 0x0002 | 0x4000, 0x44)
-            if ok or ok_d:
+            ok_k = u32.RegisterHotKey(None, self.HOTKEY_BENCH_ID, 0x0001 | 0x0002 | 0x4000, 0x4B)
+            if ok or ok_d or ok_k:
                 self._hk_filter = _HotkeyFilter()
                 QApplication.instance().installNativeEventFilter(self._hk_filter)
         except Exception:
             self._hk_filter = None
+
+    def toggle_bench(self):
+        """AltGr+K: test kaydını başlat; sürüyorsa bitirip kaydet."""
+        t = self.telemetry
+        if t.bench is not None:
+            t.bench_stop()
+            self._flush_bench_events()
+        elif t.bench_start():
+            self._bench_say("TEST BAŞLADI", "Test kaydı başladı. Bitirip kaydetmek için yine "
+                            f"{'AltGr' if IS_WIN else 'Ctrl+Alt'}+K.")
+        else:
+            self._bench_say("OYUN YOK", "Test başlatılamadı: oyun algılanmadı.")
+            notify("Raven Watch — Test başlamadı", "Oyun algılanmadı. Oyun açıkken tekrar dene.")
+        self.update()
+
+    def _bench_say(self, short, long):
+        self._bench_note = (short, time.monotonic() + 4.0)
+        if self.full_dash is not None:
+            self.full_dash.note(long)
+
+    def _flush_bench_events(self):
+        t = self.telemetry
+        while t.bench_events:
+            res, reason = t.bench_events.pop(0)
+            if res is None:
+                self._bench_say("TEST ATILDI", f"Test kaydedilmedi: {reason}")
+                notify("Raven Watch — Test kaydedilmedi", reason)
+                continue
+            body = (f"{res['gpu']} · {fmt_test_time(res['duration_s'])} · Ort. {res['avg_fps']:.0f} FPS · "
+                    f"1% Low {res['low1']:.0f}")
+            self._bench_say("KAYDEDİLDİ", f"Test kaydedildi{f' ({reason})' if reason else ''}: {body}")
+            notify(f"Test kaydedildi — {res['game']}", body + "\nKarşılaştırma: Oyun Geçmişi → Testler")
+            if self.history_win is not None and self.history_win.isVisible():
+                self.history_win.refresh()
+
+    def bench_title(self):
+        """HUD başlığında ekran kartı adının yerine geçen test durumu: (metin, kayıt sürüyor mu) ya da None."""
+        note, until = getattr(self, "_bench_note", ("", 0.0))
+        if note and until > time.monotonic():
+            return note, self.telemetry.bench is not None
+        if self.telemetry.bench is not None:
+            return f"TEST {fmt_test_time(self.telemetry.bench.sec)}", True
+        return None
 
     def redetect_game(self, report=True):
         """'Oyunu yeniden algıla' düğmesi / menüsü / AltGr+R: kare yakalayıcıyı yenile ve 2,5 sn sonra
@@ -5813,6 +6540,13 @@ class HudWindow(QWidget):
             except OSError:
                 pass
             self.dash_hotkey()
+        bench_flag = os.path.join(DATA_DIR, ".hud_bench")
+        if os.path.exists(bench_flag):          # oyun-izleyici --toggle-bench (Linux kısayolu)
+            try:
+                os.remove(bench_flag)
+            except OSError:
+                pass
+            self.toggle_bench()
         self._topmost_tick = getattr(self, "_topmost_tick", 0) + 1
         if self._topmost_tick % 4 == 0:
             self._enforce_win_topmost()
@@ -5840,6 +6574,7 @@ class HudWindow(QWidget):
             if self.sync is not None:
                 tip += "\n" + self.sync.status_text()
             self.tray.setToolTip(tip)
+        self._flush_bench_events()
         while t.finished_events:
             self._on_session_finished(t.finished_events.pop(0))
         # Yüksek sıcaklık uyarısı (10 sn kesintisiz eşik aşımı, en fazla 10 dk'da bir)
@@ -5896,6 +6631,7 @@ class HudWindow(QWidget):
 
     def shutdown(self):
         self.save_settings()
+        self.telemetry.bench_stop("panel kapandı")     # süren test kaybolmasın
         self.telemetry.checkpoint_now()
         self.telemetry.stop()
 
@@ -5910,6 +6646,8 @@ class HudWindow(QWidget):
         self.history_win.refresh()
         if tab_index == 2:
             self.history_win.open_compare()
+        elif tab_index == "testler":
+            self.history_win.open_benches()
         elif isinstance(tab_index, int) and not isinstance(tab_index, bool):
             self.history_win.tabs.setCurrentIndex(tab_index)
         self.history_win.show()
@@ -6045,6 +6783,14 @@ class HudWindow(QWidget):
                                else "🔄 Yeniden Algıla + Ölçümü Sıfırla (Ctrl+Alt+R)", self)
         act_redetect.triggered.connect(self.redetect_game)
         menu.addAction(act_redetect)
+        key = "AltGr+K" if IS_WIN else "Ctrl+Alt+K"
+        act_bench = QAction(f"⏹ Testi Bitir ve Kaydet ({key})" if self.telemetry.bench is not None
+                            else f"⏺ Test Kaydını Başlat ({key})", self)
+        act_bench.triggered.connect(lambda: self.toggle_bench())
+        menu.addAction(act_bench)
+        act_tests = QAction("🧪 Testler ve Grafik Karşılaştırma…", self)
+        act_tests.triggered.connect(lambda: self.open_history("testler"))
+        menu.addAction(act_tests)
         act_hist = QAction("📊 Oyun Geçmişi…", self)
         act_hist.triggered.connect(lambda: self.open_history())
         menu.addAction(act_hist)
@@ -6573,8 +7319,21 @@ class HudWindow(QWidget):
         p.setFont(f_gpu_title)
         p.setPen(white)
         sm = self.summary
-        p.drawText(QRectF(16, 8, col_split - 22, 42), Qt.AlignmentFlag.AlignCenter,
-                   "SON OYUN" if sm else t.gpu_name)
+        bt = self.bench_title()
+        if bt:                       # test kaydı: ekran kartı adının yerinde kırmızı nokta + süre
+            p.setFont(self._font(18 if bt[1] else 16))
+            off = 0
+            if bt[1]:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(240, 80, 64))
+                tw = p.fontMetrics().horizontalAdvance(bt[0])
+                off = 10
+                p.drawEllipse(QPointF(16 + (col_split - 22 - tw) / 2 - 4, 29), 6, 6)
+                p.setPen(white)
+            p.drawText(QRectF(16 + off, 8, col_split - 22, 42), Qt.AlignmentFlag.AlignCenter, bt[0])
+        else:
+            p.drawText(QRectF(16, 8, col_split - 22, 42), Qt.AlignmentFlag.AlignCenter,
+                       "SON OYUN" if sm else t.gpu_name)
 
         # Neon green underline under RX 9070 XT
         p.setPen(QPen(green, 3))
@@ -9130,9 +9889,9 @@ class FullscreenDash(QWidget):
             self._text(p, QRectF(28, 1020, 900, 40), note, 12, acc, weight=QFont.Weight.Bold)
         else:
             mod = "AltGr" if IS_WIN else "Ctrl+Alt"
-            hint = (f"{mod}+R: ölçümü sıfırla  ·  {mod}+D: pano  ·  Ctrl+Shift+R: HUD  ·  "
+            hint = (f"{mod}+R: ölçümü sıfırla  ·  {mod}+D: pano  ·  {mod}+K: test kaydı  ·  Ctrl+Shift+R: HUD  ·  "
                     "Esc / çift tık: kapat  ·  F11: pencere  ·  programa sağ tık: görev  ·  "
-                    "GPU kartı: sürükle / tekerlek döndür, çift tık ilk açı")
+                    "GPU kartı: sürükle, çift tık ilk açı")
             self._text(p, QRectF(28, 1020, 1320, 40), hint, 11, self.c_dim, weight=QFont.Weight.DemiBold)
         if hud.sync is not None:
             try:
@@ -9241,6 +10000,8 @@ class FullscreenDash(QWidget):
         if t.game_name:
             sess, total = self._game_times(t)
             state = "DURAKLATILDI" if t.fps is None else "OYNANIYOR"
+            if t.bench is not None:
+                state = f"● TEST KAYDI {fmt_test_time(t.bench.sec)}"
             self._text(p, right, t.game_name[:34], 22, white, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self._text(p, QRectF(1176, 76, 568, 30),
                        f"{state}  ·  Oturum {fmt_clock_timer(sess)}  ·  Toplam {fmt_duration(total)}", 13, acc,
