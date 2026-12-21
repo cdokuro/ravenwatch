@@ -1,0 +1,10 @@
+# Çalışma kopyası Windows'ta da (core.autocrlf=true olsa bile) LF kalır.
+# Yayın dosyaları bu kopyadan alınsa bile Linux'ta "python3\r" / "bash\r" hatası çıkmaz.
+* text=auto eol=lf
+
+# Windows toplu iş dosyası CRLF ister; depodaki baytlar olduğu gibi korunur.
+*.bat -text
+
+*.png binary
+*.ico binary
+*.zip binary
