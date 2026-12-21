@@ -66,6 +66,43 @@ class WatchTests(unittest.TestCase):
         finally:
             hud.shutdown()
 
+    def test_update_check_does_not_block_startup(self):
+        sys.argv = [str(program / "oyun-izleyici"), "--snapshot"]
+        g = runpy.run_path(sys.argv[0])["SyncManager"].__init__.__globals__  # run_path kopya döndürür
+        release = threading.Event()
+        notes = []
+
+        def slow_api(*_a, **_k):          # yavaş ağ: GitHub yanıtı 3 sn gecikiyor
+            release.wait(3)
+            return 200, {"assets": []}
+        saved = g["github_api_request"], g["notify"]
+        g["github_api_request"], g["notify"] = slow_api, lambda *a: notes.append(a)
+        try:
+            import time as _t
+            t0 = _t.perf_counter()
+            sm = g["SyncManager"](None, {"kimlik": "test", "senkron": "kapali"}, {})
+            self.assertLess(_t.perf_counter() - t0, 0.5)      # kurucu ağı beklemez
+            self.assertFalse(sm.tick())                        # sonuç henüz yok, arayüz takılmaz
+            release.set()
+            sm._upd_thread.join(3)
+            sm.tick()
+            self.assertFalse(sm.update_available)
+            self.assertEqual(notes, [])
+        finally:
+            release.set()
+            g["github_api_request"], g["notify"] = saved
+
+    def test_ui_launch_args_use_cached_bytecode_on_windows(self):
+        args = service.ui_launch_args("pythonw.exe", r"C:\RW\app\oyun_izleyici.pyw", "--hud", "--auto-hud")
+        if service.IS_WIN:
+            self.assertEqual(args[1], "-c")
+            self.assertIn("oyun_izleyici.pyw", args[2])       # kur.ps1 süreç eşlemesi için yol kalmalı
+            self.assertIn("run_module('oyun_izleyici'", args[2])
+            self.assertEqual(args[3:], ["--hud", "--auto-hud"])
+        # Linux'taki uzantısız betik (~/.local/bin/oyun-izleyici) her zaman doğrudan çalışır
+        self.assertEqual(service.ui_launch_args("python3", "/home/u/.local/bin/oyun-izleyici", "--hud"),
+                         ["python3", "/home/u/.local/bin/oyun-izleyici", "--hud"])
+
 
 if __name__ == "__main__":
     unittest.main()

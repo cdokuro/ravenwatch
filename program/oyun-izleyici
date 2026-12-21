@@ -18,7 +18,7 @@ import time
 import math
 from collections import deque
 
-APP_VERSION = "0.6.7"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
+APP_VERSION = "0.6.8"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
 
 def version_key(v):
     """Sürüm karşılaştırma anahtarı. 0.4.8'e (depo adı "ravenwatch" olunca) geçmeden önceki
@@ -1233,6 +1233,8 @@ class SyncManager:
         self.update_available = False
         self.remote_version = None
         self._notified_update_ver = None
+        self._upd_thread = None   # arka plan güncelleme kontrolü
+        self._upd_result = None   # (sürüm | None,) — tick() uygular
         self._thread = None
         self._result = None
         self._again = False
@@ -1301,50 +1303,60 @@ class SyncManager:
         return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
     def check_app_update(self):
-        """Güncelleme rozetini public GitHub release'in sürümü kurulu sürümden büyükse gösterir.
-        manifest.json'da "app_version" (gerçek sürüm) okunur; "version" yalnızca eski 4.x
-        istemcilerin güncellemeyi görebilmesi için tutulan geriye uyumluluk alanıdır.
+        """Güncelleme kontrolünü ARKA PLANDA başlatır ve hemen döner. Eskiden bu ağ isteği
+        (GitHub API + manifest, 20 + 15 sn zaman aşımı) HUD / pano penceresi açılmadan önce ve
+        her senkrondan sonra arayüz iş parçacığında çalışıp açılışı ve paneli bekletiyordu.
+        Sonuç tick() içinde _apply_app_update() ile arayüz iş parçacığında uygulanır."""
+        t = self._upd_thread
+        if t is not None and t.is_alive():
+            return
+        import threading
+        self._upd_thread = threading.Thread(target=self._fetch_app_update, daemon=True)
+        self._upd_thread.start()
+
+    def _fetch_app_update(self):
+        """(arka plan) public GitHub release'in sürümü kurulu sürümden büyükse onu, değilse None'ı
+        self._upd_result'a yazar. manifest.json'da "app_version" (gerçek sürüm) okunur; "version"
+        yalnızca eski 4.x istemcilerin güncellemeyi görebilmesi için tutulan geriye uyumluluk alanıdır.
         Kaynak: public repo latest release → manifest.json (release+hash zinciri)."""
+        ver = None
         try:
             import json as _json
             import urllib.request as _ur
             _status, release = github_api_request(
                 "GET", "https://api.github.com/repos/cdokuro/ravenwatch/releases/latest")
-            manifest_asset = None
-            for asset in release.get("assets", []):
-                if asset.get("name") == "manifest.json":
-                    manifest_asset = asset
-                    break
-            if manifest_asset is None:
-                self.update_available = False
-                self.remote_version = None
-                return False
-            with _ur.urlopen(manifest_asset["browser_download_url"], timeout=15) as resp:
-                manifest = _json.loads(resp.read().decode("utf-8"))
-            ver_str = manifest.get("app_version") or manifest.get("version", "")
-            m = re.match(r'^(\d+)\.(\d+)\.(\d+)$', ver_str)
-            if not m:
-                self.update_available = False
-                self.remote_version = None
-                return False
-            rem = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            loc = self._parse_version(f'APP_VERSION = "{APP_VERSION}"') or (0, 0, 0)
-            if version_key(rem) <= version_key(loc):
-                self.update_available = False
-                self.remote_version = None
-                return False
-            self.update_available = True
-            self.remote_version = ver_str
-            if self._notified_update_ver != ver_str:
-                self._notified_update_ver = ver_str
-                notify(f"Raven Watch — Yeni Sürüm v{ver_str}!",
-                       "GitHub'dan büyük bir uygulama güncellemesi indirildi. "
-                       "Paneldeki 'GÜNCELLE' rozetine veya sağ tık menüsündeki 'Uygulamayı Şimdi Güncelle'ye tıklayın.")
-            return True
+            manifest_asset = next((a for a in release.get("assets", []) if a.get("name") == "manifest.json"), None)
+            if manifest_asset is not None:
+                with _ur.urlopen(manifest_asset["browser_download_url"], timeout=15) as resp:
+                    manifest = _json.loads(resp.read().decode("utf-8"))
+                ver_str = manifest.get("app_version") or manifest.get("version", "")
+                m = re.match(r'^(\d+)\.(\d+)\.(\d+)$', ver_str)
+                if m:
+                    rem = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                    loc = self._parse_version(f'APP_VERSION = "{APP_VERSION}"') or (0, 0, 0)
+                    if version_key(rem) > version_key(loc):
+                        ver = ver_str
         except Exception:
-            self.update_available = False
-            self.remote_version = None
+            ver = None
+        self._upd_result = (ver,)
+
+    def _apply_app_update(self):
+        """(arayüz iş parçacığı) Biten güncelleme kontrolünün sonucunu uygular; rozet durumu
+        değiştiyse True döner."""
+        res = self._upd_result
+        if res is None:
             return False
+        self._upd_result = None
+        ver = res[0]
+        changed = bool(ver) != self.update_available or ver != self.remote_version
+        self.update_available = bool(ver)
+        self.remote_version = ver
+        if ver and self._notified_update_ver != ver:
+            self._notified_update_ver = ver
+            notify(f"Raven Watch — Yeni Sürüm v{ver}!",
+                   "GitHub'dan büyük bir uygulama güncellemesi indirildi. "
+                   "Paneldeki 'GÜNCELLE' rozetine veya sağ tık menüsündeki 'Uygulamayı Şimdi Güncelle'ye tıklayın.")
+        return changed
 
     # --- ana iş parçacığı ---
     def request(self):
@@ -1357,11 +1369,12 @@ class SyncManager:
 
     def tick(self):
         """Panelin 500 ms'lik zamanlayıcısından çağrılır."""
+        upd = self._apply_app_update()
         if not self.enabled:
-            return False
+            return upd
         if self._thread is not None:
             if self._thread.is_alive():
-                return False
+                return upd
             self._thread = None
             ok, err = self._result
             if ok:
@@ -1377,7 +1390,7 @@ class SyncManager:
         if time.time() >= self.next_at:
             self.next_at = time.time() + SYNC_INTERVAL_SEC
             self._start()
-        return False
+        return upd
 
     def _start(self):
         import threading
@@ -5711,8 +5724,14 @@ class HistoryWindow(QWidget):
             pyw = py[:-10] + "pythonw.exe"
             if os.path.isfile(pyw):
                 py = pyw
+        args = [py, os.path.abspath(__file__), "--hud"]
         try:
-            subprocess.Popen([py, os.path.abspath(__file__), "--hud"], close_fds=True, **_hidden())
+            import pc_izleyici as _pci   # önbellekli bayt koduyla hızlı başlatma (Windows)
+            args = _pci.ui_launch_args(py, os.path.abspath(__file__), "--hud")
+        except Exception:
+            pass
+        try:
+            subprocess.Popen(args, close_fds=True, **_hidden())
         except Exception:
             pass
 

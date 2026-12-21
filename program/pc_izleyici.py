@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 from collections import defaultdict
 
-APP_VERSION = "0.6.7"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar
+APP_VERSION = "0.6.8"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar
 
 def version_key(v):
     """Sürüm karşılaştırma anahtarı. 0.4.8'e (depo adı "ravenwatch" olunca) geçmeden önceki
@@ -106,6 +106,22 @@ def _hidden():
     if IS_WIN:
         return {"creationflags": 0x08000000}
     return {}
+
+
+def ui_launch_args(python_exe, app_script, *flags):
+    """HUD / pano sürecinin komut satırı. Windows'ta .pyw betiği doğrudan çalıştırılınca Python
+    ~480 KB'lık kaynağı HER açılışta yeniden derler (~0,26 sn); modül olarak çalıştırınca
+    __pycache__'teki bayt kodu kullanılır (~2 ms). Yol komut satırında kalır, böylece kurulum
+    betiğinin "*oyun_izleyici.pyw*" süreç eşlemesi çalışmaya devam eder."""
+    stem, ext = os.path.splitext(os.path.basename(app_script))
+    if IS_WIN and ext.lower() in (".py", ".pyw") and stem.isidentifier():
+        code = ("import os,sys,runpy,importlib.util as u;p=%r;d=os.path.dirname(p);sys.path.insert(0,d);"
+                "s=u.find_spec(%r);"
+                "runpy.run_module(%r,run_name='__main__',alter_sys=True) "
+                "if s and s.origin and os.path.normcase(os.path.abspath(s.origin))==os.path.normcase(p) "
+                "else runpy.run_path(p,run_name='__main__')") % (os.path.abspath(app_script), stem, stem)
+        return [python_exe, "-c", code, *flags]
+    return [python_exe, app_script, *flags]
 
 
 def _slug(text):
@@ -3300,7 +3316,7 @@ class PCActivityDaemon:
                 os.remove(HUD_STOP_FLAG)
         except OSError:
             pass
-        args = [self._python_exe(), self.app_script, "--hud"]
+        args = ui_launch_args(self._python_exe(), self.app_script, "--hud")
         if auto:
             args.append("--auto-hud")
         try:
@@ -3350,7 +3366,7 @@ class PCActivityDaemon:
         if self._dash_proc is not None and self._dash_proc.poll() is None:
             # Zaten açıksa yeniden odaklamak için ikinci tetikleme göndermeyelim
             return
-        args = [self._python_exe(), self.app_script, "--dashboard"] + (extra_args or [])
+        args = ui_launch_args(self._python_exe(), self.app_script, "--dashboard", *(extra_args or []))
         try:
             self._dash_proc = subprocess.Popen(args, close_fds=True, **_hidden())
         except Exception:
@@ -3737,7 +3753,7 @@ def run_daemon(app_script=None):
                 pyw = py[:-10] + "pythonw.exe"
                 if os.path.isfile(pyw):
                     py = pyw
-            subprocess.Popen([py, app_script, "--dashboard"], close_fds=True, **_hidden())
+            subprocess.Popen(ui_launch_args(py, app_script, "--dashboard"), close_fds=True, **_hidden())
         return
     try:
         daemon = PCActivityDaemon(app_script=app_script)
