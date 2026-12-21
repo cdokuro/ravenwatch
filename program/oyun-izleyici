@@ -18,7 +18,7 @@ import time
 import math
 from collections import deque
 
-APP_VERSION = "0.6.6"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
+APP_VERSION = "0.6.7"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
 
 def version_key(v):
     """Sürüm karşılaştırma anahtarı. 0.4.8'e (depo adı "ravenwatch" olunca) geçmeden önceki
@@ -5974,6 +5974,172 @@ class StayOpenMenu(QMenu):
             pass
 
 
+def instrument(p, x, y, radius, percent, ink, track):
+    """Moving needle, graduated from zero at the left to full scale at the right."""
+    p.save()
+    p.translate(x, y)
+    p.scale(radius / 80, radius / 80)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(track, 6))
+    p.drawArc(QRectF(-76, -76, 152, 152), 200*16, -220*16)
+    p.rotate(-110)
+    for i in range(41):
+        p.setPen(QPen(ink if i % 5 == 0 else track, 2 if i % 5 == 0 else 1.5))
+        p.drawLine(0, -70, 0, -59 if i % 5 == 0 else -65)
+        p.rotate(5.5)
+    if percent is not None:
+        p.rotate(-225.5 + 2.2 * max(0, min(100, percent)))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ink)
+        p.drawPolygon(QPolygonF([QPointF(-3, 7), QPointF(0, -61), QPointF(3, 7)]))
+        p.drawEllipse(QPointF(0, 0), 5, 5)
+    p.restore()
+
+
+class StudioPanel:
+    """Two instruments on the same 390 x 682 logical canvas."""
+    def __init__(self, hud, painter, accent, text, surface, track, edge):
+        self.p, self.hud = painter, hud
+        self.ink, self.text, self.surface, self.track, self.edge = accent, text, surface, track, edge
+        self.dim = QColor(STUDIO[hud.theme][7])
+        self.analog = hud.theme == "kehribar"
+        self.t = hud.telemetry
+
+    def label(self, x, y, w, h, value, size, color=None, side=0):
+        p = self.p
+        f = QFont("Georgia" if self.analog and size >= 22 else
+                  "Consolas" if self.analog else "Segoe UI")
+        f.setWeight(QFont.Weight.Bold if self.analog else QFont.Weight.DemiBold)
+        for px in range(size, 9, -1):
+            f.setPixelSize(px)
+            p.setFont(f)
+            if p.fontMetrics().horizontalAdvance(value) <= w:
+                break
+        flags = Qt.AlignmentFlag
+        align = flags.AlignLeft if side < 0 else flags.AlignRight if side else flags.AlignHCenter
+        p.setPen(color or self.text)
+        p.drawText(QRectF(x,y,w,h), align | flags.AlignVCenter,
+                   p.fontMetrics().elidedText(value, Qt.TextElideMode.ElideRight, int(w)))
+
+    def trace(self, x, y, w, h, data):
+        p = self.p
+        for i in range(4):
+            p.fillRect(QRectF(x,y+i*h/3,w,1), self.track)
+        if len(data) < 2:
+            self.label(x,y,w,h,"Oyun bekleniyor",14,self.dim)
+            return
+        top = max(1, max(data)*1.1)
+        pts = [QPointF(x+i*w/(len(data)-1), y+h-h*v/top) for i,v in enumerate(data)]
+        path = QPainterPath(pts[0])
+        for pt in pts[1:]:
+            path.lineTo(pt)
+        glow = QLinearGradient(0,y,0,y+h)
+        tint = QColor(self.ink)
+        tint.setAlpha(int(90*self.hud.opacity))
+        glow.setColorAt(0,tint)
+        tint.setAlpha(0)
+        glow.setColorAt(1,tint)
+        fill = QPainterPath(path)
+        fill.lineTo(x+w,y+h)
+        fill.lineTo(x,y+h)
+        p.fillPath(fill,QBrush(glow))
+        p.setPen(QPen(self.ink,2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+    def meter(self,x,y,w,pct,ink):
+        p = self.p
+        pct = max(0,min(100,pct or 0))
+        if self.analog:
+            for i in range(24):
+                p.fillRect(QRectF(x+i*w/24,y,w/24-2,10),ink if i<round(pct*.24) else self.track)
+        else:
+            p.fillRect(QRectF(x,y,w,5),self.track)
+            p.fillRect(QRectF(x,y,w*pct/100,5),ink)
+
+    def draw(self):
+        p,t,hud = self.p,self.t,self.hud
+        sm,bt = hud.summary,hud.bench_title()
+        fps,low,avg,ft = ((sm["avg_fps"],sm["low1"],sm["low01"],sm.get("avg_ft")) if sm else
+                          (t.fps,t.fps_low,t.fps_avg,t.frametime_ms))
+        p.save()
+        hud._draw_settings_gear_icon(p,15,15,5.2,self.ink,hud.dots_hover)
+        self.label(36,1,318,29,bt[0] if bt else "SON OYUN" if sm else
+                   "KARE HIZI" if self.analog else "PERFORMANS",14,QColor("#ff7768") if bt else self.dim)
+        stats = [("1% LOW",_num(low)),("0.1% LOW" if sm else "ORTALAMA",_num(avg)),
+                 ("KARE SÜRESİ",_num(ft,1," ms"))]
+        if self.analog:
+            # Auto-range, with the active upper limit printed on the dial.
+            limit = max(120, math.ceil((fps or 0)/60)*60)
+            instrument(p,195,157,123,None if fps is None else 100*fps/limit,self.ink,self.edge)
+            self.label(12,116,58,30,"0",16,self.dim)
+            self.label(320,116,58,30,str(limit),16,self.dim)
+            self.label(105,166,180,52,_num(fps),45)
+            self.label(110,219,170,18,"ORT. FPS" if sm else "FPS",14,self.ink)
+        else:
+            self.label(20,26,230,86,_num(fps),74,self.ink,-1)
+            self.label(244,61,124,38,"ORT. FPS" if sm else "FPS",23,self.dim,1)
+            if sm:
+                self.label(18,123,354,100,fmt_duration(sm["duration_s"],True),30)
+            else:
+                self.trace(20,125,350,104,[v[0] for v in list(t.fps_hist)[-120:] if v[0] is not None])
+        for i,(key,val) in enumerate(stats):
+            x=12+122*i
+            self.label(x,248,122,18,key,12,self.dim)
+            self.label(x,266,122,32,val,23)
+        devices = [
+            ("GPU",t.gpu_name,t.gpu_load,t.gpu_temp,t.gpu_watt,_num(t.gpu_mhz,0," MHz"),self.ink),
+            ("CPU",t.cpu_name,t.cpu_load,t.cpu_temp,t.cpu_watt,_num(t.cpu_ghz,2," GHz"),secondary_accent(self.ink))]
+        for i,(name,model,load,temp,power,clock,ink) in enumerate(devices):
+            temp_text = _num(temp or None,0," °C")
+            heat = temp_color(temp, self.text, True)
+            if self.analog:
+                x=10+i*188
+                p.fillRect(QRectF(x,308,182,215),self.surface)
+                self.label(x+4,311,174,23,name,16,ink)
+                instrument(p,x+91,418,77,load,ink,self.edge)
+                self.label(x+5,425,172,33,_num(load,0,"%"),26)
+                self.label(x+6,459,170,20,model,14,self.dim)
+                self.label(x+6,481,83,17,temp_text,14,heat)
+                self.label(x+90,481,86,17,_num(power,0," W"),14)
+                self.label(x+6,500,170,19,clock,14,self.dim)
+            else:
+                y=308+i*111
+                p.setBrush(self.surface)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawRoundedRect(QRectF(12,y,366,103),16,16)
+                self.label(26,y+6,226,23,name+"   "+model,16,ink,-1)
+                self.label(252,y+5,110,40,_num(load,0,"%"),30,self.text,1)
+                self.label(26,y+31,220,22,temp_text+"    "+_num(power,0," W")+"    "+clock,14,heat,-1)
+                self.meter(26,y+63,336,load,ink)
+                if i and t.core_loads:
+                    step=336/len(t.core_loads)
+                    for j,v in enumerate(t.core_loads):
+                        height=1+16*min(100,v or 0)/100
+                        p.fillRect(QRectF(26+j*step,y+92-height,step*.8,height),ink)
+                else:
+                    self.label(26,y+73,336,24,_num(t.fan_rpm,0," RPM")+"    ·    "+_num(t.gpu_mem_mhz,0," MHz VRAM"),14,self.dim,-1)
+        memory=[("VRAM",t.vram_pct,t.vram_used_mb/1024,t.vram_total_mb/1024),
+                ("RAM",t.ram_pct,t.ram_used_gb,t.ram_total_gb)]
+        for i,(name,pct,used,total) in enumerate(memory):
+            x=18+182*i if self.analog else 20
+            y=537 if self.analog else 530+i*43
+            w=170 if self.analog else 350
+            self.label(x,y,w,23,name+"  "+_num(pct,0,"%"),15,self.ink,-1)
+            self.label(x,y+22 if self.analog else y,w,22,f"{used:.1f} / {total:.0f} GB",15,self.text,1)
+            self.meter(x,y+51 if self.analog else y+28,w,pct,tier_color(pct,self.ink,True))
+        if self.analog:
+            self.label(10,606,370,23,_num(t.fan_rpm,0," RPM")+"   /   "+_num(t.gpu_mem_mhz,0," MHz VRAM"),14,self.dim)
+        else:
+            self.label(20,615,155,24,"KARE SÜRESİ",12,self.dim,-1)
+            if not sm and len(t.ft_hist)>1:
+                self.trace(167,615,201,25,list(t.ft_hist))
+        self.label(16,646,180,28,t.ram_speed_label or "SİSTEM",14,self.dim,-1)
+        self.label(196,646,178,28,"PSU  "+_num(t.psu_watt,0," W"),17,self.ink,1)
+        p.restore()
+
+
+
 class HudWindow(QWidget):
     DOTS_RECT = QRectF(4, 4, 24, 24)        # sol üstteki küçük ayarlar çarkı menü butonu
     UPDATE_RECT = QRectF(8, 738, 374, 26)  # güncelleme varsa alt bilgi satırı tıklanabilir alan
@@ -6706,7 +6872,7 @@ class HudWindow(QWidget):
                        pos.y() * self.base_h / max(1, self.height()) - self.header_h)
 
     def _on_anim(self):
-        if self._check_stop() or not self.isVisible():
+        if self._check_stop() or not self.isVisible() or self.theme in STUDIO:
             return
         sx = self.width() / float(self.base_w)
         sy = self.height() / float(self.base_h)
@@ -7344,6 +7510,12 @@ class HudWindow(QWidget):
             self._draw_header(p, W, hh, edna, green, white, QColor(190, 200, 195))
             p.translate(0, hh)       # asıl panel içeriği şeridin altından başlar
 
+        if self.theme in STUDIO:
+            StudioPanel(self, p, green, white, bg_cell, green_dim, border_outer).draw()
+            self._footer(p, green, white, grid_col)
+            p.end()
+            return
+
         col_split = 216  # Left column width = 216, Right column = 174
 
         # Izgara Y koordinatları
@@ -7680,7 +7852,12 @@ class HudWindow(QWidget):
         p.setPen(green)
         p.drawText(QRectF(rx + 74, y_psu_div + 18, rw - 70, 32), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{t.psu_watt} W")
 
-        # =====================================================================
+        self._footer(p, green, white, grid_col)
+        p.end()
+
+    def _footer(self, p, green, white, grid_col):
+        W, H, hh, y_r4 = self.base_w, self.base_h, self.header_h, 682
+        t, sm, edna = self.telemetry, self.summary, self.theme == "edna"
         # ROW 3.5 (TELEMETRİ ŞERİDİ): Canlı Ağ / Ping / Disk veya Oyun Gecikme / Darboğaz
         # =====================================================================
         y_footer = y_r4 + self.telem_h
@@ -7804,7 +7981,7 @@ class HudWindow(QWidget):
             else:
                 p.drawText(QRectF(8, y_footer + 48, W - 16, 28), Qt.AlignmentFlag.AlignCenter, sub_footer)
 
-        p.end()
+
 
 
 # =============================================================================
@@ -9110,12 +9287,7 @@ class FullscreenDash(QWidget):
         self.phase = 0.0
         self.fan_angle = 0.0
         self._xf = (0.0, 0.0, 1.0)          # (ofset x, ofset y, ölçek) — mantıksal 1920x1080 -> pencere
-        self.ART_RECTS = (QRectF(1822, 50, 48, 48),      # yenile düğmesi (dönerken)
-                          QRectF(832, 172, 268, 162),    # GPU kartı görseli (3B, döndürülebilir)
-                          QRectF(1384, 180, 270, 156),   # AM5 işlemci görseli
-                          QRectF(1116, 728, 236, 180),   # RAM modülleri
-                          QRectF(836, 724, 244, 140))    # PSU
-        self.GPU_BOX = QRectF(846, 190, 232, 128)         # 3B kartın döndüğü kutu (merkez = dönme noktası)
+        self._layout_instruments(hud.theme)
         self.gpu_rot = pulse_default_rot()
         try:
             vals = [float(v) for v in str(hud.settings.value("dash_gpu_rot", "") or "").split(",")]
@@ -9299,9 +9471,20 @@ class FullscreenDash(QWidget):
                 return True
         return False
 
+    def _layout_instruments(self, theme):
+        self._layout_theme = theme
+        self._columns = {"kehribar": (572, 28, 1372), "kutup": (1112, 28, 572)}.get(theme, (28, 828, 1372))
+        _, gpu_x, cpu_x = self._columns
+        self.ART_RECTS = (QRectF(1822, 50, 48, 48),      # yenile düğmesi (dönerken)
+                          QRectF(gpu_x+4, 172, 268, 162),    # GPU kartı görseli (3B, döndürülebilir)
+                          QRectF(cpu_x+12, 180, 270, 156),   # AM5 işlemci görseli
+                          QRectF(1116, 728, 236, 180),   # RAM modülleri
+                          QRectF(836, 724, 244, 140))    # PSU
+        self.GPU_BOX = QRectF(gpu_x+18, 190, 232, 128)         # 3B kartın döndüğü kutu (merkez = dönme noktası)
+
     def _gpu_hit(self, lp):
         # kartın çevresindeki tüm görsel alanı tutulabilir (SICAKLIK sütununa ve YÜK halkasına taşmadan)
-        return QRectF(832, 168, 262, 162).contains(lp)
+        return self.GPU_BOX.adjusted(-14, -22, 16, 12).contains(lp)
 
     def _gpu_turn(self, dyaw, dpitch):
         """Ekrana göre döndür: yatay hareket dikey eksen, dikey hareket yatay eksen etrafında."""
@@ -9558,7 +9741,14 @@ class FullscreenDash(QWidget):
     def _card(self, p, r, title=None, sub=None):
         p.setPen(QPen(self.c_border, 1.2))
         p.setBrush(self.c_card)
-        p.drawRoundedRect(r, 14, 14)
+        if self.hud.theme == "kehribar":
+            p.drawRect(r)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(self.c_track, 1))
+            p.drawRect(r.adjusted(5,5,-5,-5))
+        else:
+            radius = 26 if self.hud.theme == "kutup" else 14
+            p.drawRoundedRect(r, radius, radius)
         if title:
             self._text(p, QRectF(r.x() + 24, r.y() + 14, r.width() - 48, 30), title, 13, self.c_accent)
         if sub:
@@ -9566,6 +9756,17 @@ class FullscreenDash(QWidget):
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, QFont.Weight.DemiBold)
 
     def _ring(self, p, cx, cy, r, pct, color, label, value_txt):
+        if self.hud.theme == "kehribar":
+            instrument(p, cx, cy+4, r, pct, color, self.c_border)
+            self._text(p, QRectF(cx-r,cy+13,2*r,40), value_txt,22,self.c_text,Qt.AlignmentFlag.AlignCenter)
+            return
+        if self.hud.theme == "kutup":
+            self._text(p, QRectF(cx-r,cy-66,2*r,65), value_txt,36,color,Qt.AlignmentFlag.AlignCenter)
+            series = self.h_gpu_load if self.GPU_BOX.left() <= cx <= self.GPU_BOX.right() else self.h_cpu_load
+            area = QRectF(cx-r, cy+12, 2*r, 48)
+            p.fillRect(area, self.c_track)
+            self._series(p, area, self._padded(series,series.maxlen), 0,100,color,True,2)
+            return
         width = r * 0.16
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(self.c_track, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
@@ -9720,7 +9921,11 @@ class FullscreenDash(QWidget):
         self._draw_header(p, t)
 
         # ---------------- FPS kartı ----------------
-        r = QRectF(28, 144, 780, 520)
+        # Keep the lower interactive row fixed; only the upper instruments change places.
+        if self._layout_theme != theme:
+            self._layout_instruments(theme)
+        fps_x, gpu_x, cpu_x = self._columns
+        r = QRectF(fps_x, 144, 780, 520)
         game = t.game_name or ""
         self._card(p, r, "FPS", game.upper()[:40] if game else "OYUN BEKLENİYOR")
         fps_txt = f"{t.fps}" if t.fps is not None else "—"
@@ -9753,7 +9958,7 @@ class FullscreenDash(QWidget):
                    weight=QFont.Weight.DemiBold)
 
         # ---------------- GPU kartı ----------------
-        r = QRectF(828, 144, 524, 520)
+        r = QRectF(gpu_x, 144, 524, 520)
         self._card(p, r, "GPU", (t.gpu_name or "")[:34])
         self._draw_gpu_art(p, r.x() + 140, r.y() + 62, acc, t.gpu_load)
         self._ring(p, r.x() + 146, r.y() + 262, 76, t.gpu_load, acc, "YÜK", f"{t.gpu_load or 0}%")
@@ -9781,7 +9986,7 @@ class FullscreenDash(QWidget):
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         # ---------------- CPU kartı ----------------
-        r = QRectF(1372, 144, 520, 520)
+        r = QRectF(cpu_x, 144, 520, 520)
         self._card(p, r, "CPU", (t.cpu_name or "")[:34])
         self._draw_cpu_art(p, r.x() + 146, r.y() + 112, 44 * 2.45, sec, t)   # GPU ikonuyla aynı çizgi ölçeği
         self._ring(p, r.x() + 146, r.y() + 262, 76, t.cpu_load, sec, "YÜK", f"{t.cpu_load or 0}%")

@@ -45,13 +45,23 @@ class WatchTests(unittest.TestCase):
         try:
             menu = hud._build_context_menu()
             themes = next(a.menu() for a in menu.actions() if "Tema" in a.text())
-            for key in ("kutup", "kehribar"):
+            dash = ui["FullscreenDash"](hud)
+            dash.resize(1280,720)
+            for key in ("kutup", "kehribar", "klasik", "edna", "mica"):
                 title = ui["THEME_INFO"][key][0]
                 next(a for a in themes.actions() if a.text() == title).trigger()
                 self.assertEqual(hud.theme, key)
                 pal = ui["theme_palette"](key, hud.accent_hex)
                 self.assertTrue(ui["QColor"](pal["text"]).isValid())
-                self.assertFalse(hud.grab().isNull())
+                hud.accent_hex = "#73eaca"
+                for fps in (None, 144):
+                    hud.telemetry.fps = fps
+                    dash.sample(hud.telemetry)
+                    self.assertFalse(hud.grab().isNull())
+                    self.assertFalse(dash.grab().isNull())
+                self.assertTrue(dash._gpu_hit(dash.GPU_BOX.center()))
+                self.assertTrue(dash.ART_RECTS[1].contains(dash.GPU_BOX))
+                self.assertEqual(dash.GPU_BOX.left(), 46 if key in ui["STUDIO"] else 846)
             self.assertFalse(ui["app_icon"]().isNull())
         finally:
             hud.shutdown()
