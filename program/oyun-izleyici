@@ -18,7 +18,7 @@ import time
 import math
 from collections import deque
 
-APP_VERSION = "0.6.10"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
+APP_VERSION = "0.6.11"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
 
 def version_key(v):
     """Sürüm karşılaştırma anahtarı. 0.4.8'e (depo adı "ravenwatch" olunca) geçmeden önceki
@@ -2675,7 +2675,6 @@ class WinFrameCapture:
         if not os.path.isfile(self.exe):
             self.status, self.error = "PresentMon yok", f"PresentMon bulunamadı: {self.exe}"
             return False
-        self._kill_stale()
         threading.Thread(target=self._reader, daemon=True).start()
         threading.Thread(target=self._ticker, daemon=True).start()
         return True
@@ -2761,6 +2760,12 @@ class WinFrameCapture:
 
     def _reader(self):
         import csv
+        # Process enumeration must not stall the first paint.
+        if not self._stop:
+            try:
+                self._kill_stale()
+            except OSError:
+                pass
         wait = 5
         while not self._stop:
             started = time.monotonic()
@@ -11266,6 +11271,14 @@ def main():
         return
     snapshot = "--snapshot" in sys.argv
     daemon_hud = "--hud" in sys.argv
+    if IS_WIN and daemon_hud and "--standby" in sys.argv:
+        # No window, database, sensors or capture until the service signals us.
+        # EOF also releases this process if the service exits unexpectedly.
+        import sqlite3
+        from PySide6 import QtSvg
+        _win_psutil()
+        if not sys.stdin or sys.stdin.buffer.read(1) != b"1":
+            return
     lock = None
     if not snapshot:
         lock = acquire_single_instance(15.0 if os.environ.get("OI_RESTART") else 0.0)

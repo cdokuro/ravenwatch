@@ -142,6 +142,43 @@ class WatchTests(unittest.TestCase):
             release.set()
             g["github_api_request"], g["notify"] = saved
 
+    def test_one_standby_per_panel_and_fallback(self):
+        from unittest.mock import Mock, patch
+        d = service.PCActivityDaemon.__new__(service.PCActivityDaemon)
+        d.stop_requested = False
+        d._standby = d._hud_proc = d._closing_hud = None
+        d._retry_standby = 0
+        d.app_script = "oyun_izleyici.pyw"
+        child = Mock()
+        child.poll.return_value = None
+        from io import BytesIO
+        child.stdin = BytesIO()
+        with patch.object(service, "IS_WIN", True), patch.object(service.subprocess, "Popen", return_value=child) as spawn:
+            d._prepare_hud()
+            d._prepare_hud()
+            self.assertFalse(d.is_hud_running())
+            self.assertIn("--standby", spawn.call_args.args[0])
+            self.assertIs(d._wake_hud(), child)
+            self.assertTrue(child.stdin.closed)
+            self.assertIsNone(d._wake_hud())
+            spawn.assert_called_once()
+            d._prepare_hud()
+            child.stdin = BytesIO()
+            child.poll.return_value = 1
+            self.assertIsNone(d._wake_hud())
+            self.assertTrue(child.stdin.closed)
+
+    def test_reopen_preserves_pending_stop(self):
+        from unittest.mock import Mock
+        d = service.PCActivityDaemon.__new__(service.PCActivityDaemon)
+        d._hud_proc = None
+        d._closing_hud = Mock()
+        d._closing_hud.poll.return_value = None
+        d.ensure_hud_running(auto=False)
+        self.assertIs(d._reopen, False)
+        d.stop_hud()
+        self.assertIsNone(d._reopen)
+
     def test_ui_launch_args_use_cached_bytecode_on_windows(self):
         args = service.ui_launch_args("pythonw.exe", r"C:\RW\app\oyun_izleyici.pyw", "--hud", "--auto-hud")
         if service.IS_WIN:

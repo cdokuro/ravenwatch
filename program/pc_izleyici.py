@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 from collections import defaultdict
 
-APP_VERSION = "0.6.10"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar
+APP_VERSION = "0.6.11"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar
 
 def version_key(v):
     """Sürüm karşılaştırma anahtarı. 0.4.8'e (depo adı "ravenwatch" olunca) geçmeden önceki
@@ -3278,6 +3278,10 @@ class PCActivityDaemon:
 
         # Çocuk HUD & Dashboard süreç yönetimi
         self._hud_proc = None
+        self._standby = None
+        self._retry_standby = 0
+        self._closing_hud = None
+        self._reopen = None
         self._hud_auto_launched = False
         self._hud_suppressed_until_game_ends = False
         self._hud_started_ts = 0.0
@@ -3307,9 +3311,49 @@ class PCActivityDaemon:
     def is_hud_running(self):
         return self._hud_proc is not None and self._hud_proc.poll() is None
 
+    def _prepare_hud(self):
+        if not IS_WIN or self.stop_requested or self.is_hud_running():
+            return
+        if self._standby is not None:
+            if self._standby.poll() is None:
+                return
+            self._standby.stdin.close()
+            self._standby = None
+        if time.monotonic() < self._retry_standby:
+            return
+        self._retry_standby = time.monotonic() + 15
+        # python.exe with CREATE_NO_WINDOW guarantees a working stdin pipe.
+        exe = os.path.join(os.path.dirname(sys.executable), "python.exe")
+        args = ui_launch_args(exe, self.app_script, "--hud", "--standby")
+        try:
+            self._standby = subprocess.Popen(args, stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_hidden())
+        except OSError:
+            self._standby = None
+
+    def _wake_hud(self):
+        proc, self._standby = self._standby, None
+        if proc is None:
+            return None
+        try:
+            with proc.stdin as pipe:
+                if proc.poll() is None:
+                    pipe.write(b"1")
+                    pipe.flush()
+                    self._retry_standby = 0
+                    return proc
+        except OSError:
+            pass
+        return None
+
     def ensure_hud_running(self, auto=True):
         if self.is_hud_running():
             return
+        if self._closing_hud is not None and self._closing_hud.poll() is None:
+            # Never clear the old panel's stop flag before it releases its lock.
+            self._reopen = auto
+            return
+        self._closing_hud = self._reopen = None
         try:
             if os.path.exists(HUD_STOP_FLAG):
                 os.remove(HUD_STOP_FLAG)
@@ -3319,13 +3363,14 @@ class PCActivityDaemon:
         if auto:
             args.append("--auto-hud")
         try:
-            self._hud_proc = subprocess.Popen(args, close_fds=True, **_hidden())
+            self._hud_proc = self._wake_hud() or subprocess.Popen(args, close_fds=True, **_hidden())
             self._hud_auto_launched = auto
             self._hud_started_ts = time.monotonic()
         except Exception:
             self._hud_proc = None
 
     def stop_hud(self):
+        self._reopen = None
         if not self.is_hud_running():
             self._hud_proc = None
             return
@@ -3335,7 +3380,7 @@ class PCActivityDaemon:
                 f.write("1")
         except OSError:
             pass
-        proc = self._hud_proc
+        proc = self._closing_hud = self._hud_proc
         self._hud_proc = None
         self._hud_auto_launched = False
 
@@ -3607,6 +3652,9 @@ class PCActivityDaemon:
 
     def step(self):
         now = time.time()
+        if self._reopen is not None and self._closing_hud.poll() is not None:
+            self.ensure_hud_running(self._reopen)
+        self._prepare_hud()
         if os.path.isfile(HUD_TOGGLE_FLAG):
             try:
                 os.remove(HUD_TOGGLE_FLAG)
@@ -3713,6 +3761,8 @@ class PCActivityDaemon:
         self.shutdown()
 
     def shutdown(self):
+        if self._standby is not None:
+            self._standby.stdin.close()
         self.flush_now()
         self.stop_hud()
         self.res_sampler.close()
