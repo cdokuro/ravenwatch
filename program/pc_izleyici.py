@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 from collections import defaultdict
 
-APP_VERSION = "0.6.9"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar
+APP_VERSION = "0.6.10"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar
 
 def version_key(v):
     """Sürüm karşılaştırma anahtarı. 0.4.8'e (depo adı "ravenwatch" olunca) geçmeden önceki
@@ -3113,32 +3113,31 @@ if IS_WIN:
             cfg = self.daemon.cfg
             auto_on = cfg.get("hud_oto", "kapali") == "acik"
             always_on = cfg.get("hud_hep_acik", "kapali") == "acik"
-            ram_mb = self.daemon.self_ram_mb()
 
-            self._u32.AppendMenuW(menu, MF_STRING, self.CMD_DASHBOARD, "Meraklısına Veriler")
+            self._u32.AppendMenuW(menu, MF_STRING, self.CMD_DASHBOARD, "Sistem verileri")
             self._u32.SetMenuDefaultItem(menu, self.CMD_DASHBOARD, 0)
-            self._u32.AppendMenuW(menu, MF_STRING, self.CMD_WEB_KOMUTA, "🌐 Raven Watch Web (serhatbahar.com/komuta)")
+            self._u32.AppendMenuW(menu, MF_STRING, self.CMD_WEB_KOMUTA, "RavenWatch Web")
             self._u32.AppendMenuW(
                 menu, MF_STRING, self.CMD_TOGGLE_HUD,
-                "🎮 Canlı Oyun HUD'unu Kapat (Ctrl+Shift+R)" if hud_on else "🎮 Canlı Oyun HUD'unu Aç (Ctrl+Shift+R)",
+                "Paneli kapat\tCtrl+Shift+R" if hud_on else "Paneli aç\tCtrl+Shift+R",
             )
             self._u32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             self._u32.AppendMenuW(
                 menu, MF_STRING | (MF_CHECKED if auto_on else 0),
-                self.CMD_TOGGLE_AUTO, "Oyun Açılınca HUD Otomatik Aç",
+                self.CMD_TOGGLE_AUTO, "Oyun başlayınca paneli aç",
             )
             self._u32.AppendMenuW(
                 menu, MF_STRING | (MF_CHECKED if always_on else 0),
-                self.CMD_TOGGLE_ALWAYS, "HUD Hep Açık Kalsın",
+                self.CMD_TOGGLE_ALWAYS, "Panel hep açık kalsın",
             )
             self._u32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-            sync_lbl = "🔄 Şimdi Senkronize Et"
+            sync_lbl = "Şimdi eşitle"
             if self.daemon.sync.last_ok:
                 sync_lbl += f" (son {time.strftime('%H:%M', time.localtime(self.daemon.sync.last_ok))})"
             self._u32.AppendMenuW(menu, MF_STRING, self.CMD_SYNC, sync_lbl)
-            self._u32.AppendMenuW(menu, MF_STRING, self.CMD_SETTINGS, f"⚙️ GitHub && Ayarlar…  ({ram_mb:.0f} MB)")
+            self._u32.AppendMenuW(menu, MF_STRING, self.CMD_SETTINGS, "GitHub ve ayarlar…")
             self._u32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-            self._u32.AppendMenuW(menu, MF_STRING, self.CMD_EXIT, "❌ Çıkış")
+            self._u32.AppendMenuW(menu, MF_STRING, self.CMD_EXIT, "Çıkış")
 
             pt = POINT()
             self._u32.GetCursorPos(ctypes.byref(pt))

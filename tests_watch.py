@@ -44,23 +44,38 @@ class WatchTests(unittest.TestCase):
         hud = ui["HudWindow"](daemon_managed=True)
         try:
             menu = hud._build_context_menu()
-            themes = next(a.menu() for a in menu.actions() if "Tema" in a.text())
+            self.assertIn("Görünüm…", [a.text() for a in menu.actions()])
             dash = ui["FullscreenDash"](hud)
             dash.resize(1280,720)
-            layouts = next(a.menu() for a in menu.actions() if "Arayüz" in a.text())
-            self.assertEqual([a.text() for a in layouts.actions()],
-                             [ui["INTERFACE_INFO"][k] for k in ui["INTERFACES"]])
-            gpu_left = {"klasik": 846, "dijital": 46, "analog": 46, "radar": 1390, "konsol": 1390}
+            dialog = hud._appearance()
+            before = hud.ui, hud.theme, hud.accent_hex
+            dialog.layouts.button(1).click()
+            dialog.themes.setCurrentIndex((dialog.themes.currentIndex()+1) % dialog.themes.count())
+            self.assertEqual(before, (hud.ui, hud.theme, hud.accent_hex))
+            dialog.reject()
+            self.assertEqual(dialog.result(), 0)
+            dialog.deleteLater()
+            tray = ui["StayOpenMenu"](owner=hud)
+            for _ in range(2):
+                hud._fill_tray_menu(tray)
+                self.assertEqual(sum(a.text() == "Görünüm…" for a in tray.actions()), 1)
+            from PySide6.QtWidgets import QPushButton
+            gpu_left = {"klasik": 846, "dijital": 46, "analog": 46, "radar": 1390, "konsol": 1390,
+                        "studyo": 46, "serit": 590}
             for key in ("kutup", "kehribar", "klasik", "edna", "mica"):
-                title = ui["THEME_INFO"][key][0]
-                next(a for a in themes.actions() if a.text() == title).trigger()
+                dialog = hud._appearance()
+                dialog.themes.setCurrentIndex(dialog.themes.findData(key))
+                dialog.layouts.button(len(ui["INTERFACES"])-1).click()
+                dialog.findChild(QPushButton, "apply").click()
+                self.assertEqual(hud.ui, ui["INTERFACES"][-1])
+                dialog.deleteLater()
                 self.assertEqual(hud.theme, key)
                 pal = ui["theme_palette"](key, hud.accent_hex)
                 self.assertTrue(ui["QColor"](pal["text"]).isValid())
                 hud.accent_hex = "#73eaca"
                 # her renk teması her arayüzle çalışır; arayüz seçimi temayı değiştirmez
                 for layout in ui["INTERFACES"]:
-                    next(a for a in layouts.actions() if a.text() == ui["INTERFACE_INFO"][layout]).trigger()
+                    hud.set_ui(layout)
                     self.assertEqual((hud.ui, hud.theme), (layout, key))
                     for fps in (None, 144):
                         hud.telemetry.fps = fps
@@ -71,6 +86,33 @@ class WatchTests(unittest.TestCase):
                     self.assertTrue(dash.ART_RECTS[1].contains(dash.GPU_BOX))
                     self.assertEqual(dash.GPU_BOX.left(), gpu_left[layout])
             self.assertFalse(ui["app_icon"]().isNull())
+        finally:
+            hud.shutdown()
+
+    def test_studyo_serit_edge_values(self):
+        # Stüdyo ve Şerit: kayıtlı, adlı ve uç değerlerde çizim hatası yok
+        # (paintEvent içindeki hata PySide6'da süreci çökertir).
+        sys.argv = [str(program / "oyun-izleyici"), "--snapshot"]
+        ui = runpy.run_path(sys.argv[0])
+        app = ui["QApplication"].instance() or ui["QApplication"](sys.argv)
+        hud = ui["HudWindow"](daemon_managed=True)
+        try:
+            dash = ui["FullscreenDash"](hud)
+            dash.resize(1280,720)
+            t = hud.telemetry
+            for layout in ("studyo", "serit"):
+                self.assertIn(layout, ui["INTERFACES"])
+                self.assertTrue(ui["INTERFACE_INFO"][layout])
+                hud.set_ui(layout)
+                self.assertEqual(hud.ui, layout)
+                # sıcaklık None: uykudaki kart / okunamayan CPU sensörü; FPS None: oyun yok
+                for cores, val, temp, fps in (([100], 100, 105, 999), ([0] * 64, 0, 0, 1),
+                                              ([], 150, None, 0), ([50] * 8, 50, None, None)):
+                    t.core_loads, t.gpu_load, t.cpu_load, t.vram_pct, t.ram_pct = cores, val, val, val, val
+                    t.gpu_temp, t.cpu_temp, t.fps = temp, temp, fps
+                    dash.sample(t)
+                    self.assertFalse(hud.grab().isNull())
+                    self.assertFalse(dash.grab().isNull())
         finally:
             hud.shutdown()
 

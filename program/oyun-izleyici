@@ -18,7 +18,7 @@ import time
 import math
 from collections import deque
 
-APP_VERSION = "0.6.9"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
+APP_VERSION = "0.6.10"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
 
 def version_key(v):
     """Sürüm karşılaştırma anahtarı. 0.4.8'e (depo adı "ravenwatch" olunca) geçmeden önceki
@@ -3711,14 +3711,20 @@ THEME_INFO = {
     "kehribar": ("Kehribar", "#FFC36B"),
 }
 # Arayüz (yerleşim ve gösterge takımı) temadan bağımsızdır: her arayüz her renk temasıyla kullanılabilir.
-INTERFACES = ("klasik", "dijital", "analog", "radar", "konsol")
+INTERFACES = ("klasik", "dijital", "analog", "radar", "konsol", "studyo", "serit")
 INTERFACE_INFO = {
     "klasik": "▦ Klasik",
     "dijital": "📈 Dijital (canlı grafik)",
     "analog": "⏲️ Analog (ibreli saatler)",
     "radar": "◎ Radar (iç içe halkalar)",
     "konsol": "⌨️ Konsol (terminal)",
+    "studyo": "🎚️ Stüdyo (mikser)",
+    "serit": "▤ Şerit (yatay bantlar)",
 }
+# Şerit arayüzünün dar yazı tipi; Windows'ta Bahnschrift, Linux'ta DejaVu / Noto'ya düşer.
+SERIT_FAMILIES = ["Bahnschrift SemiCondensed", "Bahnschrift", "Arial Narrow", "DejaVu Sans Condensed", *UI_FAMILIES]
+# Stüdyo LED basamakları: alt bölüm vurgu rengi, sonra amber, tepe kırmızı.
+STUDYO_LED_WARN, STUDYO_LED_PEAK = "#ffc36b", "#ff7768"
 # Eski sürümlerde Kutup / Kehribar seçimi yerleşimi de belirliyordu; ilk açılışta aynı görünüm korunur.
 LEGACY_THEME_UI = {"kutup": "dijital", "kehribar": "analog"}
 
@@ -3912,21 +3918,13 @@ QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 
 def build_menu_style(theme="klasik", accent_hex="#40ff70"):
     p = theme_palette(theme, accent_hex)
-    if theme == "mica":   # Windows 11 bağlam menüsü görünümü: ince kenar, yuvarlak seçim, normal kalınlık
-        return f"""
+    return f"""
 QMenu {{ background-color: {p['surface']}; color: {p['text']}; border: 1px solid {p['border_strong']};
          border-radius: 8px; padding: 4px; font-family: 'Segoe UI Variable Text', 'Segoe UI'; font-size: 13px; }}
 QMenu::item {{ padding: 6px 22px 6px 14px; border-radius: 4px; margin: 1px 2px; }}
 QMenu::item:selected {{ background-color: {p['hover']}; color: {p['text']}; }}
 QMenu::item:disabled {{ color: {p['text_dim']}; }}
 QMenu::separator {{ height: 1px; background: {p['border']}; margin: 4px 10px; }}
-"""
-    return f"""
-QMenu {{ background-color: {p['surface']}; color: {p['text']}; border: 1px solid {p['accent']}; font-weight: bold; }}
-QMenu::item {{ padding: 6px 20px; }}
-QMenu::item:selected {{ background-color: {p['hover']}; color: {p['accent']}; }}
-QMenu::item:disabled {{ color: {p['text_dim']}; }}
-QMenu::separator {{ height: 1px; background: {p['border_strong']}; margin: 4px 8px; }}
 """
 
 
@@ -6043,7 +6041,9 @@ class StudioPanel:
         f = QFont("Georgia" if self.analog and size >= 22 else
                   "Consolas" if self.analog or self.mono else
                   "Bahnschrift" if self.ui == "radar" else "Segoe UI")
-        f.setWeight(QFont.Weight.Bold if self.analog or self.mono else QFont.Weight.DemiBold)
+        if self.ui == "serit":
+            f.setFamilies(SERIT_FAMILIES)
+        f.setWeight(QFont.Weight.Bold if self.analog or self.mono or self.ui == "studyo" else QFont.Weight.DemiBold)
         for px in range(size, 9, -1):
             f.setPixelSize(px)
             p.setFont(f)
@@ -6313,11 +6313,216 @@ class StudioPanel:
         self._bottom()
         p.restore()
 
+    # ---- Stüdyo: mikser masası (LED sütunları + fader'lar) ----------------------------
+    def led_column(self, x, y, w, h, pct, ink, n=16):
+        """Alttan yukarı yanan dikey LED sütunu; üst basamaklar amber ve kırmızıya döner."""
+        p = self.p
+        pct = max(0.0, min(100.0, float(pct or 0)))
+        on = int(round(n*pct/100))
+        seg = h/n
+        for k in range(n):
+            frac = k/n
+            col = (self.track if k >= on else ink if frac < 0.7 else
+                   QColor(STUDYO_LED_WARN) if frac < 0.9 else QColor(STUDYO_LED_PEAK))
+            p.fillRect(QRectF(x, y+h-(k+1)*seg+1, w, max(1.0, seg-2)), col)
+
+    def fader(self, x, y, h, pct, ink):
+        """Dikey fader yuvası, yan ölçek çizgileri ve değer konumundaki kapak."""
+        p = self.p
+        pct = max(0.0, min(100.0, float(pct or 0)))
+        p.fillRect(QRectF(x-1.5, y, 3, h), self.track)
+        for k in range(11):
+            p.fillRect(QRectF(x-9, y+h*k/10-0.5, 6 if k % 5 == 0 else 3, 1), self.dim)
+        cy = y+h-h*pct/100
+        p.setPen(QPen(self.text, 1))
+        p.setBrush(self.surface)
+        p.drawRoundedRect(QRectF(x-8, cy-6, 16, 12), 2, 2)
+        p.fillRect(QRectF(x-8, cy-1, 16, 2), ink)
+
+    def draw_studyo(self):
+        p,t,hud = self.p,self.t,self.hud
+        sm,bt = hud.summary,hud.bench_title()
+        fps,low,avg,ft = self._values()
+        sec = secondary_accent(self.ink)
+        p.save()
+        hud._draw_settings_gear_icon(p,15,15,5.2,self.ink,hud.dots_hover)
+        self.label(36,1,318,29,bt[0] if bt else "SON OYUN" if sm else "STÜDYO",14,
+                   QColor("#ff7768") if bt else self.dim)
+        limit = max(120, math.ceil((fps or 0)/60)*60)
+        # ana çıkış: iri FPS, kare süresi dalga formu ve iki LED sütunu (anlık / 1% low)
+        p.setPen(QPen(self.edge,1))
+        p.setBrush(self.surface)
+        p.drawRoundedRect(QRectF(12,36,366,202),8,8)
+        self.label(22,42,256,96,_num(fps),80,self.ink,-1)
+        self.label(22,138,256,22,("ORT. FPS" if sm else "FPS")+f"  ·  0 – {limit}",14,self.dim,-1)
+        if sm:
+            self.label(22,168,256,58,fmt_duration(sm["duration_s"],True),24,self.text,-1)
+        else:
+            vals = [v for v in list(t.ft_hist)[-50:] if v is not None]
+            mid = 200
+            p.fillRect(QRectF(22,mid-0.5,256,1),self.track)
+            if len(vals) > 1:
+                top = max(vals) or 1.0
+                bw = 256/50
+                for j,v in enumerate(vals):
+                    h = max(1.0, 24*v/top)
+                    p.fillRect(QRectF(22+j*bw,mid-h,bw-1.2,2*h),self.ink)
+            else:
+                self.label(22,170,256,22,"Oyun bekleniyor",14,self.dim,-1)
+        for i,(name,val,ink) in enumerate((("ANLIK",fps,self.ink),("1%",low,sec))):
+            x = 292+i*42
+            self.led_column(x,46,28,164,None if val is None else 100*val/limit,ink,20)
+            self.label(x-6,212,40,20,name,11,self.dim)
+        self._stats_row(low,avg,ft)
+        # kanal şeritleri: her biri LED sütunu + fader + değer
+        chans = [("GPU",t.gpu_load,_num(t.gpu_load,0,"%"),_num(t.gpu_watt,0," W"),self.ink),
+                 ("CPU",t.cpu_load,_num(t.cpu_load,0,"%"),_num(t.cpu_watt,0," W"),sec),
+                 ("VRAM",t.vram_pct,_num(t.vram_pct,0,"%"),f"{t.vram_used_mb/1024:.1f} G",
+                  tier_color(t.vram_pct,self.ink,True)),
+                 ("RAM",t.ram_pct,_num(t.ram_pct,0,"%"),f"{t.ram_used_gb:.1f} G",
+                  tier_color(t.ram_pct,self.ink,True)),
+                 ("GPU °C",t.gpu_temp,_num(t.gpu_temp or None,0,"°"),_num(t.gpu_mhz,0," MHz"),
+                  temp_color(t.gpu_temp,self.ink,True)),
+                 ("CPU °C",t.cpu_temp,_num(t.cpu_temp or None,0,"°"),_num(t.cpu_ghz,2," GHz"),
+                  temp_color(t.cpu_temp,sec,True))]
+        cw = 366/len(chans)
+        for i,(name,pct,txt,sub,ink) in enumerate(chans):
+            x = 12+i*cw
+            p.setPen(QPen(self.edge,1))
+            p.setBrush(self.surface)
+            p.drawRoundedRect(QRectF(x+2,304,cw-4,296),6,6)
+            self.label(x+3,308,cw-6,20,name,13,ink)
+            self.led_column(x+9,336,11,206,pct,ink,18)
+            self.fader(x+cw-19,336,206,pct,ink)
+            self.label(x+3,548,cw-6,26,txt,19)
+            self.label(x+3,574,cw-6,20,sub,11,self.dim)
+        # çekirdekler: küçük LED sütunları
+        if t.core_loads:
+            n = len(t.core_loads)
+            step = 358/n
+            for j,v in enumerate(t.core_loads):
+                self.led_column(16+j*step,606,max(1.5,step-2),34,v,sec,5)
+        else:
+            self.label(16,606,358,34,_num(t.fan_rpm,0," RPM")+"   ·   "+_num(t.gpu_mem_mhz,0," MHz VRAM"),13,self.dim)
+        self._bottom()
+        p.restore()
+
+    # ---- Şerit: yatay bantlar -----------------------------------------------------------
+    def lane(self, y, h, ink):
+        """Solda renkli sekme, sağa uzanan bant zemini."""
+        self.p.fillRect(QRectF(12,y,5,h),ink)
+        self.p.fillRect(QRectF(19,y,359,h),self.surface)
+
+    def hatch(self, x, y, w, h, pct, ink):
+        """Eğik çizgili şerit çubuğu; %25'lik ayraçlarla."""
+        p = self.p
+        pct = max(0.0, min(100.0, float(pct or 0)))
+        p.fillRect(QRectF(x,y,w,h),self.track)
+        fw = w*pct/100
+        if fw > 0.5:
+            p.save()
+            p.setClipRect(QRectF(x,y,fw,h))
+            p.fillRect(QRectF(x,y,fw,h),ink)
+            p.setPen(QPen(QColor(0,0,0,70), max(1.5,h/4)))
+            step = max(6.0, h*1.2)
+            k = -h
+            while k < fw:
+                p.drawLine(QPointF(x+k,y+h),QPointF(x+k+h,y))
+                k += step
+            p.restore()
+        for q in (0.25,0.5,0.75):
+            p.fillRect(QRectF(x+w*q-0.5,y-2,1,h+4),self.edge)
+
+    def draw_serit(self):
+        p,t,hud = self.p,self.t,self.hud
+        sm,bt = hud.summary,hud.bench_title()
+        fps,low,avg,ft = self._values()
+        sec = secondary_accent(self.ink)
+        p.save()
+        hud._draw_settings_gear_icon(p,15,15,5.2,self.ink,hud.dots_hover)
+        self.label(36,1,318,29,bt[0] if bt else "SON OYUN" if sm else "ŞERİT",14,
+                   QColor("#ff7768") if bt else self.dim)
+        limit = max(120, math.ceil((fps or 0)/60)*60)
+        # FPS bandı: iri değer, tavana göre şerit çubuk, basamaklı FPS akışı
+        self.lane(36,200,self.ink)
+        self.label(28,38,200,92,_num(fps),80,self.ink,-1)
+        self.label(228,46,140,26,"ORT. FPS" if sm else "FPS",20,self.dim,1)
+        self.label(228,74,140,20,f"tavan {limit}",13,self.dim,1)
+        self.hatch(28,134,340,14,None if fps is None else 100*fps/limit,self.ink)
+        if sm:
+            self.label(28,158,340,70,fmt_duration(sm["duration_s"],True),26)
+        else:
+            data = [v[0] for v in list(t.fps_hist)[-60:] if v[0] is not None]
+            if len(data) < 2:
+                self.label(28,158,340,70,"Oyun bekleniyor",15,self.dim)
+            else:
+                top = max(1.0, max(data))
+                bw, base = 340/60, 228
+                edge = QPainterPath(QPointF(28, base-62*data[0]/top))
+                for j,v in enumerate(data):
+                    yv = base-62*v/top
+                    edge.lineTo(28+j*bw, yv)
+                    edge.lineTo(28+(j+1)*bw, yv)
+                area = QPainterPath(edge)
+                area.lineTo(28+len(data)*bw, base)
+                area.lineTo(28, base)
+                area.closeSubpath()
+                tint = QColor(self.ink)
+                tint.setAlpha(int(80*hud.opacity))
+                p.fillPath(area, tint)
+                p.setPen(QPen(self.ink,1.6))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(edge)
+        self._stats_row(low,avg,ft)
+        devices = [
+            ("GPU",t.gpu_name,t.gpu_load,t.gpu_temp,t.gpu_watt,_num(t.gpu_mhz,0," MHz"),self.ink),
+            ("CPU",t.cpu_name,t.cpu_load,t.cpu_temp,t.cpu_watt,_num(t.cpu_ghz,2," GHz"),sec)]
+        for i,(name,model,load,temp,power,clock,ink) in enumerate(devices):
+            y = 304+i*104
+            self.lane(y,96,ink)
+            self.label(28,y+4,248,22,name+"  "+(model or ""),15,ink,-1)
+            self.label(276,y+2,94,32,_num(load,0,"%"),26,self.text,1)
+            self.hatch(28,y+36,340,12,load,ink)
+            heat = temp_color(temp, self.text, True)
+            self.label(28,y+52,340,20,_num(temp or None,0," °C")+"    "+_num(power,0," W")+"    "+clock,14,heat,-1)
+            if i and t.core_loads:
+                step = 340/len(t.core_loads)
+                for j,v in enumerate(t.core_loads):
+                    hh = 2+14*min(100,v or 0)/100
+                    p.fillRect(QRectF(28+j*step,y+92-hh,max(1.0,step-2),hh),ink)
+            else:
+                self.label(28,y+74,340,20,_num(t.fan_rpm,0," RPM")+"    ·    "+_num(t.gpu_mem_mhz,0," MHz VRAM"),13,self.dim,-1)
+        memory=[("VRAM",t.vram_pct,t.vram_used_mb/1024,t.vram_total_mb/1024),
+                ("RAM",t.ram_pct,t.ram_used_gb,t.ram_total_gb)]
+        for i,(name,pct,used,total) in enumerate(memory):
+            y = 512+i*44
+            col = tier_color(pct,self.ink,True)
+            self.lane(y,38,col)
+            self.label(28,y+2,80,19,name,14,col,-1)
+            self.label(150,y+2,220,19,f"{used:.1f} / {total:.0f} GB  ·  {_num(pct,0,'%')}",14,self.text,1)
+            self.hatch(28,y+24,340,8,pct,col)
+        # kare süresi: dikey çizgi bandı, sıçramalar kırmızı
+        self.label(16,602,116,38,"KARE SÜRESİ",12,self.dim,-1)
+        vals = [v for v in list(t.ft_hist)[-56:] if v is not None]
+        if not sm and len(vals) > 1:
+            mean = sum(vals)/len(vals)
+            top = max(vals) or 1.0
+            for j,v in enumerate(vals):
+                h = max(2.0, 32*v/top)
+                p.fillRect(QRectF(136+j*234/56,638-h,2.4,h),
+                           QColor("#ff7768") if v > mean*1.6 else self.ink)
+        self._bottom()
+        p.restore()
+
     def draw(self):
         if self.ui == "radar":
             return self.draw_radar()
         if self.mono:
             return self.draw_konsol()
+        if self.ui == "studyo":
+            return self.draw_studyo()
+        if self.ui == "serit":
+            return self.draw_serit()
         p,t,hud = self.p,self.t,self.hud
         sm,bt = hud.summary,hud.bench_title()
         fps,low,avg,ft = self._values()
@@ -6697,7 +6902,7 @@ class HudWindow(QWidget):
 
     def _add_dash_settings_menu(self, menu):
         """Tam ekran pano ayarları: odak (her şeyin üstünde / normal pencere) ve boyut (tam ekran / pencere)."""
-        sub = self._submenu(menu, "⚙️ Tam Ekran Pano Ayarları")
+        sub = self._submenu(menu, "Pano ayarları")
         on_top = bool(self.settings.value("dash_on_top", True, type=bool))
         windowed = bool(self.settings.value("dash_windowed", False, type=bool))
         self._radio_menu(sub, "🎯 Odak", [(True, "📌 Her şeyin üstünde"), (False, "🪟 Normal pencere gibi")],
@@ -6779,85 +6984,147 @@ class HudWindow(QWidget):
             self._sync_history_theme()
             self.update()
 
-    def pick_accent_color(self):
-        from PySide6.QtWidgets import QColorDialog
-        title = f"{THEME_INFO[self.theme][0]} — Tema Rengini Seç (Renk Çarkı)"
-        c = QColorDialog.getColor(QColor(self.accent_hex), self, title)
-        if c.isValid():
-            self.set_accent_color(c.name())
+    def _appearance(self):
+        from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
+            QPushButton, QComboBox, QColorDialog, QGridLayout, QButtonGroup)
+        d = QDialog(self.full_dash if self._dash_visible() else self)
+        d.setWindowTitle("RavenWatch   /   Görünüm")
+        d.setStyleSheet("""
+            QDialog {background:#10151f}
+            QLabel, QPushButton, QComboBox {color:#eff5ff; font:14px 'Segoe UI'}
+            QPushButton, QComboBox {background:#202938; border:1px solid #344156;
+                border-radius:7px; padding:7px 10px}
+            QPushButton:hover, QComboBox:hover {background:#2c394d}
+            QPushButton:checked, QPushButton#apply {background:#a6e5ff; color:#0c2431; font-weight:600}
+            QPushButton:focus, QComboBox:focus {border:2px solid #65bef4}
+            QComboBox QAbstractItemView {background:#202938;color:white;selection-background-color:#36577b}
+        """)
+        row = QHBoxLayout(d)
+        row.setContentsMargins(22,20,22,20)
+        row.setSpacing(24)
+        controls = QVBoxLayout()
+        controls.setSpacing(9)
+        row.addLayout(controls)
+        preview = QLabel()
+        preview.setAccessibleName("Panel önizlemesi")
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        height = min(510, max(340, d.screen().availableGeometry().height()-150))
+        preview.setFixedSize(int(height*self.base_w/self.base_h), height)
+        row.addWidget(preview)
+        title = QLabel("Görünüm")
+        title.setStyleSheet("font:600 23px 'Segoe UI'")
+        controls.addWidget(title)
+        controls.addSpacing(6)
+        controls.addWidget(QLabel("Arayüz"))
+        grid = QGridLayout()
+        grid.setSpacing(7)
+        controls.addLayout(grid)
+        hint = QLabel()
+        hint.setStyleSheet("color:#acc0da;font-size:13px")
+        controls.addWidget(hint)
+        d.layouts = QButtonGroup(d)
+        d.themes = QComboBox()
+        d.themes.setAccessibleName("Renk teması")
+        for k in THEMES:
+            label = THEME_INFO[k][0]
+            d.themes.addItem(label if label[0].isalpha() else label.split(" ",1)[1], k)
+        d.themes.setCurrentIndex(d.themes.findData(self.theme))
+        colors = {self.theme:self.accent_hex}
+        swatches = []
+        def refresh():
+            hint.setText({
+                "klasik": "Donanım bilgileri ve geleneksel göstergeler",
+                "dijital": "Anlık FPS grafiği ve donanım kartları",
+                "analog": "İbreli kadranlar ve parçalı göstergeler",
+                "radar": "İç içe halkalar ve noktalı göstergeler",
+                "konsol": "Terminal düzeninde kompakt veriler",
+                "studyo": "Mikser tarzı seviye göstergeleri",
+                "serit": "Yan yana okunabilen yatay ölçüm bantları",
+            }.get(INTERFACES[d.layouts.checkedId()], ""))
+            key = d.themes.currentData()
+            color = colors.setdefault(key, self._theme_accent(key))
+            for button, hx in swatches:
+                active = color.lower() == hx
+                button.setText("✓" if active else "")
+                ink = "#10151f"
+                button.setStyleSheet(f"QPushButton {{background:{hx};color:{ink};border:2px solid #10151f;border-radius:15px;padding:0;font-weight:bold}} QPushButton:focus {{border:2px solid white}}")
+            custom.setText("Özel renk   " + color.upper())
+            saved = self.ui, self.theme, self.accent_hex
+            try:
+                self.ui, self.theme, self.accent_hex = INTERFACES[d.layouts.checkedId()], key, color
+                preview.setPixmap(self.grab().scaled(preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                                                      Qt.TransformationMode.SmoothTransformation))
+            finally:
+                self.ui, self.theme, self.accent_hex = saved
+        def choose(hx):
+            colors[d.themes.currentData()] = hx
+            refresh()
+        def pick():
+            c = QColorDialog.getColor(QColor(colors[d.themes.currentData()]), d, "Vurgu rengi")
+            if c.isValid():
+                choose(c.name())
+        for i,k in enumerate(INTERFACES):
+            label = INTERFACE_INFO[k].split(" (")[0]
+            b = QPushButton(label if label[0].isalpha() else label.split(" ",1)[-1])
+            b.setAccessibleName(INTERFACE_INFO[k])
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            d.layouts.addButton(b,i)
+            b.setChecked(k == self.ui)
+            grid.addWidget(b,i//4,i%4)
+        d.layouts.idClicked.connect(lambda _: refresh())
+        controls.addSpacing(6)
+        controls.addWidget(QLabel("Renk teması"))
+        controls.addWidget(d.themes)
+        d.themes.currentIndexChanged.connect(lambda _: refresh())
+        controls.addSpacing(6)
+        controls.addWidget(QLabel("Vurgu rengi"))
+        strip = QHBoxLayout()
+        controls.addLayout(strip)
+        for hx, name in zip(("#40ff70","#00e5ff","#38bdf8","#a855f7","#ff3d71","#ff6b00","#ffb300","#ffffff"),
+                            ("Yeşil","Turkuaz","Mavi","Mor","Pembe","Turuncu","Sarı","Beyaz")):
+            b = QPushButton()
+            b.setFixedSize(30,30)
+            b.setAccessibleName(name)
+            b.setToolTip(name)
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda _,v=hx: choose(v))
+            strip.addWidget(b)
+            swatches.append((b,hx))
+        actions = QHBoxLayout()
+        controls.addLayout(actions)
+        custom = QPushButton()
+        custom.clicked.connect(pick)
+        actions.addWidget(custom)
+        reset = QPushButton("Tema rengi")
+        reset.clicked.connect(lambda: choose(theme_default_accent(d.themes.currentData())))
+        actions.addWidget(reset)
+        controls.addStretch()
+        footer = QHBoxLayout()
+        controls.addLayout(footer)
+        cancel = QPushButton("Vazgeç")
+        cancel.clicked.connect(d.reject)
+        footer.addWidget(cancel)
+        apply = QPushButton("Uygula")
+        apply.setObjectName("apply")
+        apply.setDefault(True)
+        footer.addWidget(apply)
+        def commit():
+            key = d.themes.currentData()
+            self.set_theme(key)
+            self.set_accent_color(colors[key])
+            self.set_ui(INTERFACES[d.layouts.checkedId()])
+            d.accept()
+        apply.clicked.connect(commit)
+        refresh()
+        return d
 
-    def _add_color_menu(self, menu):
-        presets = [
-            ("#40ff70", "🟢 Neon Yeşil (Varsayılan)"),
-            ("#00e5ff", "🩵 Siber Camgöbeği (Cyan)"),
-            ("#ffb300", "🟡 Kehribar Sarı (Amber)"),
-            ("#ff3d71", "🔴 Kızıl / Pembe (Crimson)"),
-            ("#a855f7", "🟣 Elektrik Mor (Purple)"),
-            ("#38bdf8", "🔵 Buz Mavisi (Ice Blue)"),
-            ("#ff6b00", "🟠 Turuncu (MSI / Ryzen)"),
-            ("#ffffff", "⚪ Saf Beyaz (Monokrom)"),
-        ]
-        from PySide6.QtGui import QActionGroup
-        tsub = self._submenu(menu, "🖌️ Tema")
-        tgroup = QActionGroup(tsub)
-        tgroup.setExclusive(True)
-        theme_acts = []
-        for key in THEMES:
-            ta = tsub.addAction(THEME_INFO[key][0])
-            ta.setCheckable(True)
-            ta.setChecked(self.theme == key)
-            tgroup.addAction(ta)
-            ta.triggered.connect(lambda _=False, k=key: self.set_theme(k))
-            theme_acts.append((key, ta))
-        usub = self._submenu(menu, "🧩 Arayüz")
-        ugroup = QActionGroup(usub)
-        ugroup.setExclusive(True)
-        ui_acts = []
-        for key in INTERFACES:
-            ua = usub.addAction(INTERFACE_INFO[key])
-            ua.setCheckable(True)
-            ua.setChecked(self.ui == key)
-            ugroup.addAction(ua)
-            ua.triggered.connect(lambda _=False, k=key: self.set_ui(k))
-            ui_acts.append((key, ua))
-        act_clock = menu.addAction("🕒 Saat ve Tarih Şeridi")
-        act_clock.setCheckable(True)
-        act_clock.setChecked(self.show_clock)
-        act_clock.triggered.connect(lambda checked=False: self.set_show_clock(checked))
-        act_telem = menu.addAction("📡 Ağ / Disk / Ping Şeridi")
-        act_telem.setCheckable(True)
-        act_telem.setChecked(self.show_telem)
-        act_telem.triggered.connect(lambda checked=False: self.set_show_telem(checked))
-        sub = self._submenu(menu, "🎨 Tema Rengi / Renk Çarkı…")
-        act_default = sub.addAction("")
-        act_default.setCheckable(True)
-        act_default.triggered.connect(lambda _=False: self.set_accent_color(theme_default_accent(self.theme)))
-        sub.addSeparator()
-        preset_acts = []
-        for hx, label in presets:
-            act = sub.addAction(label.replace(" (Varsayılan)", ""))
-            act.setCheckable(True)
-            act.triggered.connect(lambda _=False, v=hx: self.set_accent_color(v))
-            preset_acts.append((hx, act))
-
-        def sync_colors():
-            for key, ta in theme_acts:
-                ta.setChecked(self.theme == key)
-            for key, ua in ui_acts:
-                ua.setChecked(self.ui == key)
-            act_clock.setChecked(self.show_clock)
-            act_telem.setChecked(self.show_telem)
-            cur = self.accent_hex.lower()
-            d = theme_default_accent(self.theme)
-            act_default.setText(f"↺ {THEME_INFO[self.theme][0]} varsayılan rengi ({d})")
-            act_default.setChecked(cur == d.lower())
-            for hx, a in preset_acts:
-                a.setChecked(cur == hx.lower())
-        sync_colors()
-        self._menu_sync.append(sync_colors)
-        sub.addSeparator()
-        act_wheel = sub.addAction("🌈 Özel Renk Çarkı Aç…")
-        act_wheel.triggered.connect(self.pick_accent_color)
+    def _open_appearance(self):
+        dialog = self._appearance()
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _set_scale(self, factor):
         self.scale_factor = factor
@@ -6965,28 +7232,11 @@ class HudWindow(QWidget):
         _NOTIFY_TRAY = self.tray            # Windows bildirimleri tepsi simgesinden gösterilir
 
     def _fill_tray_menu(self, menu):
+        for item in menu.actions():
+            if item.menu() is not None:
+                item.menu().deleteLater()
         menu.clear()
-        menu.setStyleSheet(build_menu_style(self.theme, self.accent_hex))
-        self._menu_sync = []
-        if self.sync and self.sync.update_available:
-            act_u = menu.addAction("⬆ Yeni Güncelleme Var — Şimdi Güncelle!", lambda: apply_app_update(self))
-            f = act_u.font()
-            f.setBold(True)
-            act_u.setFont(f)
-            menu.addSeparator()
-        menu.addAction("📊 Oyun Geçmişi…", lambda _=False: self.open_history())
-        menu.addAction("⚖️ PC Karşılaştırma…", lambda _=False: self.open_compare())
-        menu.addAction("📖 Kısayollar ve Kullanım Rehberi…",
-                       lambda: show_shortcuts_guide(self, self.accent_hex, self.theme))
-        menu.addAction("🙈 Paneli Gizle" if self.isVisible() else "👁️ Paneli Göster", self.toggle_panel)
-        menu.addAction("🔄 GitHub ile Senkronize Et" if (self.sync and self.sync.enabled)
-                       else "🔗 GitHub Deposu Bağla…", self.sync_or_connect)
-        menu.addSeparator()
-        self._add_color_menu(menu)
-        self._add_overlay_menu(menu)
-        self._add_opacity_menu(menu)
-        menu.addSeparator()
-        menu.addAction("🚪 Kapat", QApplication.instance().quit)
+        self._build_context_menu(menu, tray_mode=True)
 
     def toggle_panel(self):
         if self.isVisible():
@@ -7250,74 +7500,59 @@ class HudWindow(QWidget):
             self.update()
 
     def _show_context_menu(self, global_pos):
-        self._build_context_menu().exec(global_pos)
+        menu = self._build_context_menu()
+        try:
+            menu.exec(global_pos)
+        finally:
+            menu.deleteLater()
 
-    def _build_context_menu(self):
+    def _build_context_menu(self, menu=None, tray_mode=False):
         self._menu_sync = []
-        menu = StayOpenMenu(self, owner=self)
+        if menu is None:
+            menu = StayOpenMenu(self, owner=self)
         menu.setStyleSheet(build_menu_style(self.theme, self.accent_hex))
         if self.sync and self.sync.update_available:
-            act_upd = QAction("⬆ Yeni Güncelleme Var — Şimdi Güncelle!", self)
+            act_upd = QAction("Güncellemeyi yükle…", menu)
             act_upd.triggered.connect(lambda: apply_app_update(self))
             menu.addAction(act_upd)
             menu.addSeparator()
-        act_full = QAction("🖥️ Tam Ekran Panoyu Kapat" if self._dash_visible() else "🖥️ Tam Ekran Pano (Sol Monitör)", self)
-        act_full.triggered.connect(lambda: self.toggle_full_dash())
-        menu.addAction(act_full)
-        self._add_dash_settings_menu(menu)
-        act_redetect = QAction("🔄 Yeniden Algıla + Ölçümü Sıfırla (AltGr+R)" if IS_WIN
-                               else "🔄 Yeniden Algıla + Ölçümü Sıfırla (Ctrl+Alt+R)", self)
-        act_redetect.triggered.connect(self.redetect_game)
-        menu.addAction(act_redetect)
-        key = "AltGr+K" if IS_WIN else "Ctrl+Alt+K"
-        act_bench = QAction(f"⏹ Testi Bitir ve Kaydet ({key})" if self.telemetry.bench is not None
-                            else f"⏺ Test Kaydını Başlat ({key})", self)
-        act_bench.triggered.connect(lambda: self.toggle_bench())
-        menu.addAction(act_bench)
-        act_tests = QAction("🧪 Testler ve Grafik Karşılaştırma…", self)
-        act_tests.triggered.connect(lambda: self.open_history("testler"))
-        menu.addAction(act_tests)
-        act_hist = QAction("📊 Oyun Geçmişi…", self)
-        act_hist.triggered.connect(lambda: self.open_history())
-        menu.addAction(act_hist)
-        act_cmp = QAction("⚖️ PC Karşılaştırma…", self)
-        act_cmp.triggered.connect(self.open_compare)
-        menu.addAction(act_cmp)
-        act_guide = QAction("📖 Kısayollar ve Kullanım Rehberi…", self)
-        act_guide.triggered.connect(lambda: show_shortcuts_guide(self, self.accent_hex, self.theme))
-        menu.addAction(act_guide)
-        act_sync = QAction(
-            "🔄 GitHub ile Senkronize Et / Güncelleme Denetle" if (self.sync and self.sync.enabled)
-            else "🔗 GitHub Kayıt Deposu Bağla…", self)
-        act_sync.triggered.connect(self.sync_or_connect)
-        menu.addAction(act_sync)
+        menu.addAction("Panoyu kapat" if self._dash_visible() else "Tam ekran pano", lambda: self.toggle_full_dash())
+        menu.addAction("Görünüm…", self._open_appearance)
+        panel = self._submenu(menu, "Panel ayarları")
+        for title, value, callback in (
+            ("Her zaman üstte", self.always_on_top, lambda _: self._toggle_top()),
+            ("Saat ve tarih", self.show_clock, self.set_show_clock),
+            ("Ağ, disk ve ping", self.show_telem, self.set_show_telem)):
+            a = panel.addAction(title)
+            a.setCheckable(True)
+            a.setChecked(value)
+            a.triggered.connect(callback)
+        panel.addSeparator()
+        self._add_opacity_menu(panel)
+        panel.addAction("Sol monitöre taşı", self.move_to_left_hdmi_monitor)
+        panel.addAction("Boyutu sıfırla", lambda: self._set_scale(1.0))
+        self._add_dash_settings_menu(panel)
+        self._add_overlay_menu(panel)
         menu.addSeparator()
-        self._add_color_menu(menu)
+        key = "AltGr+" if IS_WIN else "Ctrl+Alt+"
+        menu.addAction(("Testi bitir ve kaydet" if self.telemetry.bench is not None else "Test kaydı başlat")
+                       + "\t" + key + "K", self.toggle_bench)
+        history = self._submenu(menu, "Geçmiş ve analiz")
+        history.addAction("Oyun geçmişi…", lambda: self.open_history())
+        history.addAction("Testler ve grafikler…", lambda: self.open_history("testler"))
+        history.addAction("Bilgisayarları karşılaştır…", self.open_compare)
+        history.addSeparator()
+        history.addAction("Yeniden algıla ve ölçümü sıfırla\t" + key + "R", self.redetect_game)
         menu.addSeparator()
-
-        act_top = QAction("📌 Her Zaman Üstte (Aktif)" if self.always_on_top else "📌 Her Zaman Üstte Tut", self)
-        act_top.triggered.connect(self._toggle_top)
-        menu.addAction(act_top)
-
-        act_hdmi = QAction("🖥️ Sol Monitöre (HDMI) Hizala", self)
-        act_hdmi.triggered.connect(self.move_to_left_hdmi_monitor)
-        menu.addAction(act_hdmi)
-
-        act_reset = QAction("📐 Boyutu Sıfırla (%100)", self)
-        act_reset.triggered.connect(lambda: self._set_scale(1.0))
-        menu.addAction(act_reset)
-        self._add_opacity_menu(menu)
-        menu.addSeparator()
-        self._add_overlay_menu(menu)
-
-        menu.addSeparator()
-        if self.tray is not None:
-            act_hide = QAction("🙈 Paneli Gizle (tepsi simgesinde kalır)", self)
-            act_hide.triggered.connect(self.hide)
-            menu.addAction(act_hide)
-        act_quit = QAction("🚪 Kapat", self)
-        act_quit.triggered.connect(QApplication.instance().quit)
-        menu.addAction(act_quit)
+        tools = self._submenu(menu, "Yardım ve eşitleme")
+        tools.addAction("Kısayollar ve kullanım…", lambda: show_shortcuts_guide(self, self.accent_hex, self.theme))
+        tools.addAction("Eşitle ve güncellemeleri denetle" if self.sync and self.sync.enabled
+                        else "GitHub deposu bağla…", self.sync_or_connect)
+        if tray_mode:
+            menu.addAction("Paneli gizle" if self.isVisible() else "Paneli göster", self.toggle_panel)
+        elif self.tray is not None:
+            menu.addAction("Paneli gizle", self.hide)
+        menu.addAction("Kapat", QApplication.instance().quit)
         return menu
 
     # --- Oyun içi gösterge (MangoHud) ve panel saydamlığı ---
@@ -7350,7 +7585,7 @@ class HudWindow(QWidget):
     def _add_overlay_menu(self, menu):
         if IS_WIN:
             return                          # oyun içi gösterge MangoHud'a bağlı (Linux)
-        sub = self._submenu(menu, "🎮 Oyun İçi Gösterge (MangoHud)")
+        sub = self._submenu(menu, "Oyun içi gösterge")
         o = self.overlay
         styled_menus = []
         self._radio_menu(sub, "👁️ Görünüm", OVERLAY_MODES, o["mode"], lambda v: self.set_overlay(mode=v))
@@ -7379,7 +7614,7 @@ class HudWindow(QWidget):
             (0.0, "%0 (Tam Şeffaf — Sadece Yazı & Grafikler)"),
         ]
         cur = min(opts, key=lambda o: abs(o[0] - self.opacity))[0]
-        m = self._radio_menu(menu, "🪟 Arka Plan Saydamlığı (Ctrl + tekerlek)", opts, cur, self.set_opacity)
+        m = self._radio_menu(menu, "Saydamlık", opts, cur, self.set_opacity)
         m.setEnabled(self.isVisible())
 
     def set_opacity(self, value):
@@ -8185,6 +8420,20 @@ class HudWindow(QWidget):
                     path.quadTo(W/2, y-10, W-3, y)
                 elif self.ui == "dijital":
                     path.cubicTo(W*.35, y-24, W*.6, y+13, W-3, y-9)
+                elif self.ui == "studyo":
+                    # fader ölçeği: düz çizgi üstünde kısa / uzun çentikler
+                    path.lineTo(W-3, y)
+                    if offset == 7:
+                        for k in range(int((W-6)/8)+1):
+                            path.moveTo(3+k*8, y)
+                            path.lineTo(3+k*8, y-(5 if k % 4 == 0 else 2))
+                elif self.ui == "serit":
+                    # iki paralel çizgi arasında eğik taramalar
+                    path.lineTo(W-3, y)
+                    if offset == 7:
+                        for k in range(int((W-10)/10)+1):
+                            path.moveTo(3+k*10, y+4)
+                            path.lineTo(7+k*10, y)
                 else:
                     for x, dy in ((.39,0),(.41,-7),(.59,-7),(.61,0),(1,0)):
                         path.lineTo((W-6)*x+3, y+dy)
@@ -9121,44 +9370,18 @@ def draw_ram_iso_icon(p, x, y, k, color, pct, phase, n=2):
     p.restore()
 
 
-APP_MARK = b"""<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+APP_MARK = """<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <defs>
-    <linearGradient id="bgGrad" x1="24" y1="16" x2="232" y2="244" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#123844"/>
-      <stop offset="0.55" stop-color="#091E2B"/>
-      <stop offset="1" stop-color="#05131E"/>
-    </linearGradient>
-
-
-    <linearGradient id="ravenMain" x1="188" y1="74" x2="40" y2="190" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="0.34" stop-color="#D5FBFE"/>
-      <stop offset="0.68" stop-color="#22D3EE"/>
-      <stop offset="1" stop-color="#0891B2"/>
-    </linearGradient>
-
-    <linearGradient id="ravenShade" x1="182" y1="98" x2="94" y2="202" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#9CFFDB"/>
-      <stop offset="0.45" stop-color="#27D9AE"/>
-      <stop offset="1" stop-color="#118E87"/>
+    <linearGradient id="tile" x1="15%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0" stop-color="#2364DB"/>
+      <stop offset="1" stop-color="#08235F"/>
     </linearGradient>
   </defs>
-
-  <!-- Midnight navy rounded square with transparent corners -->
-  <rect x="8" y="8" width="240" height="240" rx="54" ry="54" fill="url(#bgGrad)" stroke="#216374" stroke-width="4"/>
-
-<circle cx="128" cy="128" r="96" fill="none" stroke="#65F4CD" stroke-width="10" stroke-dasharray="420 184" transform="rotate(105 128 128)"/><path d="M104 193 H132 L146 165 L163 212 L178 183 H214" fill="none" stroke="#B4FFE8" stroke-linecap="round" stroke-linejoin="round" stroke-width="10"/><g transform="translate(18 0) scale(.96)">  <!-- Sculpted lower mandible & throat hackle turquoise facet -->
-  <path d="M 114,100 C 139,99 162,99 183,101 C 166,109 147,115 128,118 C 128,146 120,176 102,202 C 94,196 89,187 85,178 L 96,106 Z" fill="url(#ravenShade)"/>
-
-  <!-- Stylized raven head, overhanging corvid upper beak & swept nape plumes -->
-  <path d="M 94,66 C 130,64 166,76 190,99 C 166,98 142,99 118,101 C 109,102 104,107 101,117 C 97,140 91,164 84,180 C 72,182 58,182 46,180 C 49,166 55,154 64,144 C 54,146 44,146 36,144 C 42,108 58,80 78,70 C 83,67 88,66 94,66 Z" fill="url(#ravenMain)"/>
-
-  <!-- Crisp closed-beak cleft line -->
-  <path d="M 120,101 C 142,99 163,99 182,100" fill="none" stroke="#08152B" stroke-width="3.2" stroke-linecap="round"/>
-
-  <!-- Noble geometric raven eye aligned toward the light spot -->
-  <path d="M 94,90 L 109,84 L 118,88 C 113,95 102,97 94,90 Z" fill="#08152B"/>
-</g></svg>"""
+  <path fill="url(#tile)" d="M68 0 H188 Q256 0 256 68 V188 Q256 256 188 256 H68 Q0 256 0 188 V68 Q0 0 68 0 Z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M10 115 Q12 93 32 83 C39 62 54 52 75 52 C103 52 120 70 120 98 Q120 127 96 138 L122 196 H92 L68 145 H62 V182 L34 202 V104 Q20 106 10 115 Z M70 79 L62 100 V119 H74 Q92 119 92 99 Q92 79 74 79 Z M37 85 L58 76 C55 91 46 95 37 85 Z"/>
+  <path fill="#92DFFF" fill-rule="evenodd" d="M126 52 H149 L158 149 L175 86 H193 L210 149 L219 52 H242 L224 196 H198 L184 143 L170 196 H144 Z"/>
+</svg>
+""".encode("utf8")
 
 def draw_app_icon(p, size, accent="#40ff70"):
     from PySide6.QtSvg import QSvgRenderer
@@ -9764,7 +9987,8 @@ class FullscreenDash(QWidget):
     def _layout_instruments(self, ui):
         self._layout_ui = ui
         self._columns = {"analog": (572, 28, 1372), "dijital": (1112, 28, 572),
-                         "radar": (572, 1372, 28), "konsol": (28, 1372, 828)}.get(ui, (28, 828, 1372))
+                         "radar": (572, 1372, 28), "konsol": (28, 1372, 828),
+                         "studyo": (572, 28, 1372), "serit": (1112, 572, 28)}.get(ui, (28, 828, 1372))
         _, gpu_x, cpu_x = self._columns
         self.ART_RECTS = (QRectF(1822, 50, 48, 48),      # yenile düğmesi (dönerken)
                           QRectF(gpu_x+4, 172, 268, 162),    # GPU kartı görseli (3B, döndürülebilir)
@@ -9916,7 +10140,7 @@ class FullscreenDash(QWidget):
             if rect.contains(lp):
                 self._app_menu(name, pids, e.globalPos())
                 return
-        self.hud._build_context_menu().exec(e.globalPos())
+        self.hud._show_context_menu(e.globalPos())
 
     def note(self, text, sec=5.0):
         self._note = (text, time.monotonic() + sec)
@@ -10026,6 +10250,8 @@ class FullscreenDash(QWidget):
                               else ["Bahnschrift", *UI_FAMILIES])
                 if ui == "konsol":
                     f.setWeight(QFont.Weight.Bold)
+            elif ui == "serit":
+                f.setFamilies(SERIT_FAMILIES)
             self._font_cache[k] = f
         return f
 
@@ -10061,6 +10287,22 @@ class FullscreenDash(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(self.c_accent, 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawArc(QRectF(r.x(), r.y(), 68, 68), 100 * 16, 70 * 16)
+        elif ui == "studyo":
+            # rack paneli: hafif yuvarlak kutu, üstte ince vurgu çizgisi, köşelerde vida başları
+            p.drawRoundedRect(r, 6, 6)
+            p.fillRect(QRectF(r.x() + 18, r.y() + 3, r.width() - 36, 2), self.c_accent)
+            for sx, sy in ((r.left() + 10, r.top() + 10), (r.right() - 10, r.top() + 10),
+                           (r.left() + 10, r.bottom() - 10), (r.right() - 10, r.bottom() - 10)):
+                p.setPen(QPen(self.c_border, 1))
+                p.setBrush(self.c_track)
+                p.drawEllipse(QPointF(sx, sy), 4, 4)
+                p.drawLine(QPointF(sx - 2.5, sy + 2.5), QPointF(sx + 2.5, sy - 2.5))
+        elif ui == "serit":
+            # köşeli bant: solda kalın vurgu sekmesi, başlık altında ince ayraç
+            p.drawRect(r)
+            p.fillRect(QRectF(r.x(), r.y(), 8, r.height()), self.c_accent)
+            if title or sub:
+                p.fillRect(QRectF(r.x() + 24, r.y() + 46, r.width() - 48, 1), self.c_border)
         else:
             radius = 26 if ui == "dijital" else 14
             p.drawRoundedRect(r, radius, radius)
@@ -10105,6 +10347,43 @@ class FullscreenDash(QWidget):
             self._text(p, QRectF(cx - r - 20, cy + 34, 2 * r + 40, 22), "> " + label.replace("I", "ı").replace("İ", "i").lower(), 12, self.c_dim,
                        Qt.AlignmentFlag.AlignCenter, QFont.Weight.Bold)
             return
+        if ui == "studyo":
+            # mikser kanalı: dikey LED sütunu + fader yuvası + iri değer
+            v = max(0.0, min(100.0, float(pct or 0)))
+            n, top, h = 16, cy - r, 2 * r
+            seg = h / n
+            on = int(round(n * v / 100))
+            for k in range(n):
+                frac = k / n
+                col = (self.c_track if k >= on else color if frac < 0.7 else
+                       QColor(STUDYO_LED_WARN) if frac < 0.9 else QColor(STUDYO_LED_PEAK))
+                p.fillRect(QRectF(cx - r - 10, top + h - (k + 1) * seg + 1.5, 24, seg - 3), col)
+            fx = cx - r + 44
+            p.fillRect(QRectF(fx - 2, top, 4, h), self.c_track)
+            for k in range(11):
+                p.fillRect(QRectF(fx - 12, top + h * k / 10 - 0.5, 8 if k % 5 == 0 else 4, 1), self.c_dim)
+            fy = top + h - h * v / 100
+            p.setPen(QPen(self.c_text, 1.2))
+            p.setBrush(self.c_card)
+            p.drawRoundedRect(QRectF(fx - 13, fy - 9, 26, 18), 3, 3)
+            p.fillRect(QRectF(fx - 13, fy - 1.5, 26, 3), color)
+            self._text(p, QRectF(cx - 12, cy - 46, r + 30, 56), value_txt, 34, self.c_text,
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self._text(p, QRectF(cx - 12, cy + 12, r + 30, 24), label, 13, color,
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, QFont.Weight.Bold)
+            return
+        if ui == "serit":
+            # yatay bant: iri değer, kalın taralı çubuk, altta %10 çentikleri
+            self._text(p, QRectF(cx - r - 20, cy - 74, 2 * r + 40, 58), value_txt, 36, self.c_text,
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            bar = QRectF(cx - r - 20, cy - 8, 2 * r + 40, 26)
+            self._bar(p, bar, pct, color)
+            for k in range(11):
+                p.fillRect(QRectF(bar.x() + bar.width() * k / 10 - 0.5, bar.bottom() + 4, 1, 8 if k % 5 == 0 else 4),
+                           self.c_dim)
+            self._text(p, QRectF(cx - r - 20, cy + 34, 2 * r + 40, 24), "▸ " + label, 12, color,
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, QFont.Weight.Bold)
+            return
         if ui == "dijital":
             self._text(p, QRectF(cx-r,cy-66,2*r,65), value_txt,36,color,Qt.AlignmentFlag.AlignCenter)
             series = self.h_gpu_load if self.GPU_BOX.left() <= cx <= self.GPU_BOX.right() else self.h_cpu_load
@@ -10145,6 +10424,35 @@ class FullscreenDash(QWidget):
                 for k in range(n):
                     p.setBrush(color if v > 0.5 and k <= (n - 1) * v / 100 else self.c_track)
                     p.drawEllipse(QRectF(r.x() + k * gap, r.y() + (r.height() - d) / 2, d, d))
+            return
+        if ui == "studyo":
+            # LED dizisi: dar hücreler, üst bölüm amber ve kırmızı
+            v = max(0.0, min(100.0, float(pct or 0)))
+            cells = max(6, int(r.width() / 9))
+            cw = r.width() / cells
+            on = int(round(cells * v / 100))
+            for k in range(cells):
+                frac = k / cells
+                col = (self.c_track if k >= on else color if frac < 0.7 else
+                       QColor(STUDYO_LED_WARN) if frac < 0.9 else QColor(STUDYO_LED_PEAK))
+                p.fillRect(QRectF(r.x() + k * cw, r.y(), max(1.0, cw - 2), r.height()), col)
+            return
+        if ui == "serit":
+            # köşeli, eğik taramalı şerit çubuk
+            v = max(0.0, min(100.0, float(pct or 0)))
+            p.fillRect(r, self.c_track)
+            fw = r.width() * v / 100
+            if fw > 0.5:
+                h = r.height()
+                p.save()
+                p.setClipRect(QRectF(r.x(), r.y(), fw, h))
+                p.fillRect(r, color)
+                p.setPen(QPen(QColor(0, 0, 0, 70), max(1.5, h / 4)))
+                step, k = max(6.0, h * 1.2), -h
+                while k < fw:
+                    p.drawLine(QPointF(r.x() + k, r.bottom()), QPointF(r.x() + k + h, r.y()))
+                    k += step
+                p.restore()
             return
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(self.c_track)
