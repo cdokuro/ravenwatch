@@ -18,7 +18,7 @@ import time
 import math
 from collections import deque
 
-APP_VERSION = "0.6.5"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
+APP_VERSION = "0.6.6"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
 
 def version_key(v):
     """Sürüm karşılaştırma anahtarı. 0.4.8'e (depo adı "ravenwatch" olunca) geçmeden önceki
@@ -1941,13 +1941,28 @@ class GpuReader:
                 if os.path.exists(cand):
                     exe = cand
                     break
-        self.win_names = _win_gpu_names()
+        # Query the active display first. Starting PowerShell here used to block the first frame.
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\VIDEO") as video:
+                key = winreg.QueryValueEx(video, r"\Device\Video0")[0]
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key.split("\\", 3)[3]) as adapter:
+                name = winreg.QueryValueEx(adapter, "DriverDesc")[0]
+                if name:
+                    self.win_names = [name]
+        except (OSError, IndexError, TypeError):
+            pass
+        if not self.win_names and not exe:
+            import threading
+            def resolve_adapter():
+                self.win_names = _win_gpu_names()
+            threading.Thread(target=resolve_adapter, daemon=True).start()
         if exe:
             self.kind = "nvidia"
             self.nv = NvidiaPoller(None, exe=exe)
         elif self.lhm and self.lhm.available:
             self.kind = "lhm"
-        elif self.win_names:
+        else:
             self.kind = "win"          # AMD / Intel: Windows'ta sürücüsüz sensör yok; sadece ad
 
     def name(self):
@@ -3667,13 +3682,20 @@ class HardwareTelemetry:
 # =============================================================================
 EDNA_ACCENT = "#10a6d4"
 MICA_ACCENT = "#60cdff"   # Windows 11 Fluent 2 koyu tema vurgu rengi (RavenSpot "Windows 11 Mica" ile aynı)
-THEMES = ("klasik", "mica", "edna")
+# bg, surface, alternate, track, line, edge, type, muted type, header
+STUDIO = {
+    "kutup": ("#09152A", "#102340", "#162D4A", "#1D3857", "#25456B", "#41789A", "#F1FAFF", "#ACCAE0", "#114453"),
+    "kehribar": ("#1C1319", "#2E2024", "#39292A", "#493131", "#583B34", "#926446", "#FFF4DD", "#E1C4B0", "#5F302B"),
+}
+THEMES = ("klasik", "mica", "edna", *STUDIO)
 HUD_ICON_K = 0.98   # mini HUD'daki CPU / RAM ikon ölçeği (GPU ikonu 1.0 ölçekte; çizgi kalınlıkları eşit kalsın)
 # Her temanın görünen adı ve varsayılan vurgu rengi. Ayar anahtarı "klasik" geriye uyumluluk için korunur.
 THEME_INFO = {
     "klasik": ("⚡ Neon", "#40ff70"),
     "mica": ("🪟 Windows 11 Mica", MICA_ACCENT),
     "edna": ("🏞️ Edna (KDE)", EDNA_ACCENT),
+    "kutup": ("Kutup Işığı", "#65F2D0"),
+    "kehribar": ("Kehribar", "#FFC36B"),
 }
 
 
@@ -3728,6 +3750,14 @@ def _mix_hex(base_rgb, acc_rgb, ratio):
 
 def theme_palette(theme="klasik", accent_hex="#40ff70"):
     """Aktif panel temasına (Neon / Windows 11 Mica / Edna) ve seçili vurgu rengine uygun pencere/menü paleti."""
+    if theme in STUDIO:
+        pal = theme_palette("edna", accent_hex)
+        pal.update(zip(("bg", "surface", "surface_alt", "surface_hi", "border", "border_strong",
+                        "text", "text_dim", "header"), STUDIO[theme]))
+        bg = QColor(pal["bg"]).getRgb()[:3]
+        ac = QColor(pal["accent"]).getRgb()[:3]
+        pal.update(hover=_mix_hex(bg, ac, .20), upd_bg=_mix_hex(bg, ac, .16), upd_hover=_mix_hex(bg, ac, .30))
+        return pal
     if theme in ("edna", "mica"):
         ac = QColor(accent_hex)
         if not ac.isValid():
@@ -6515,7 +6545,7 @@ class HudWindow(QWidget):
             self.show()
             self.raise_()
 
-    def _on_tick(self):
+    def _check_stop(self):
         if self.daemon_managed:
             stop_flag = os.path.join(DATA_DIR, ".hud_stop")
             if os.path.exists(stop_flag):
@@ -6523,9 +6553,13 @@ class HudWindow(QWidget):
                     os.remove(stop_flag)
                 except OSError:
                     pass
-                self.shutdown()
-                QApplication.instance().quit()
-                return
+                QApplication.instance().quit()  # aboutToQuit handles shutdown once
+                return True
+        return False
+
+    def _on_tick(self):
+        if self._check_stop():
+            return
         reset_flag = os.path.join(DATA_DIR, ".hud_reset")
         if os.path.exists(reset_flag):          # oyun-izleyici --reset-stats (Linux kısayolu)
             try:
@@ -6553,6 +6587,8 @@ class HudWindow(QWidget):
         t = self.telemetry
         if t.gpu.nv is not None:
             t.gpu.nv.wanted = self.isVisible() or t.capturing() or self._dash_visible()
+        if IS_WIN and not t.cfg.get("gpu_adi") and t.gpu_name == "GPU":
+            t.gpu_name = t.gpu.name()
         t.update()
         # Tam ekran pano geçmişi her zaman toplanır (birkaç deque), açıldığında son 5 dakika hazır olsun
         if self.full_dash is None:
@@ -6670,7 +6706,7 @@ class HudWindow(QWidget):
                        pos.y() * self.base_h / max(1, self.height()) - self.header_h)
 
     def _on_anim(self):
-        if not self.isVisible():
+        if self._check_stop() or not self.isVisible():
             return
         sx = self.width() / float(self.base_w)
         sy = self.height() / float(self.base_h)
@@ -6920,7 +6956,12 @@ class HudWindow(QWidget):
         import datetime
         now = datetime.datetime.now()
         base = QLinearGradient(0, 0, 0, hh)
-        if edna:
+        if self.theme in STUDIO:
+            colors = STUDIO[self.theme]
+            base = QLinearGradient(0, 0, W, hh)
+            base.setColorAt(0, QColor(colors[-1]))
+            base.setColorAt(1, QColor(colors[0]))
+        elif edna:
             base.setColorAt(0.0, QColor(52, 68, 76, 255))
             base.setColorAt(1.0, QColor(40, 53, 60, 255))
         else:
@@ -7226,7 +7267,7 @@ class HudWindow(QWidget):
         hh = self.header_h
         edna = self.theme == "edna"
         mica = self.theme == "mica"
-        warm = edna or mica   # doluluk / sıcaklık uyarı renkleri
+        warm = edna or mica or self.theme in STUDIO   # doluluk / sıcaklık uyarı renkleri
         # Arka plan ve çerçeve çizgileri self.opacity ile şeffaflaşır; tüm yazılar, sayılar ve aktif grafikler %100 opak kalır.
         # Windows'ta alpha=0 olan pikseller DWM tarafından arkadaki pencereye geçer (scroll/tık çalışmaz);
         # en az 1/255 (~%0.4, gözle görünmez) tutulur ki %0 şeffaflıkta bile fare tekerleği ve sürükleme yakalansın.
@@ -7243,6 +7284,15 @@ class HudWindow(QWidget):
         grid_col = QColor(max(24, green.red() // 5 + 18), max(32, green.green() // 5 + 22), max(28, green.blue() // 5 + 20), line_alpha)
         border_outer = QColor(max(35, green.red() // 3 + 20), max(45, green.green() // 3 + 25), max(38, green.blue() // 3 + 20), line_alpha)
         white = QColor(248, 252, 249, 255)
+        if self.theme in STUDIO:
+            colors = STUDIO[self.theme]
+            bg_dark, bg_cell, green_dim, grid_col, border_outer, white = (
+                QColor(colors[i]) for i in (0, 1, 3, 4, 5, 6))
+            for c in (bg_dark, bg_cell):
+                c.setAlpha(bg_alpha)
+            green_dim.setAlpha(track_alpha)
+            for c in (grid_col, border_outer):
+                c.setAlpha(line_alpha)
         if edna:   # KDE "Edna" renk şeması
             bg_dark = QColor(38, 50, 56, bg_alpha)
             bg_cell = QColor(44, 58, 65, bg_alpha)
@@ -7656,6 +7706,23 @@ class HudWindow(QWidget):
         # =====================================================================
         # ROW 4 (BOTTOM FOOTER): Active Game on Right Screen / Brand Signature
         # =====================================================================
+        if self.theme in STUDIO:
+            # Discreet signature below the game name: aurora ribbons or stepped brass inlay.
+            tint = QColor(green)
+            tint.setAlpha(int(90 * self.opacity))
+            p.save()
+            p.setPen(QPen(tint, 1.2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for offset in (3, 7):
+                y = H - hh - offset
+                path = QPainterPath(QPointF(3, y))
+                if self.theme == "kutup":
+                    path.cubicTo(W*.35, y-24, W*.6, y+13, W-3, y-9)
+                else:
+                    for x, dy in ((.39,0),(.41,-7),(.59,-7),(.61,0),(1,0)):
+                        path.lineTo((W-6)*x+3, y+dy)
+                p.drawPath(path)
+            p.restore()
         if edna:
             draw_edna_landscape(p, W, y_footer, H - hh - y_footer)
         main_footer = sm["game"] if sm else (t.game_name if t.game_name else (t.cfg.get("baslik") or "RAVEN WATCH"))
@@ -8587,68 +8654,49 @@ def draw_ram_iso_icon(p, x, y, k, color, pct, phase, n=2):
     p.restore()
 
 
+APP_MARK = b"""<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bgGrad" x1="24" y1="16" x2="232" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#123844"/>
+      <stop offset="0.55" stop-color="#091E2B"/>
+      <stop offset="1" stop-color="#05131E"/>
+    </linearGradient>
+
+
+    <linearGradient id="ravenMain" x1="188" y1="74" x2="40" y2="190" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.34" stop-color="#D5FBFE"/>
+      <stop offset="0.68" stop-color="#22D3EE"/>
+      <stop offset="1" stop-color="#0891B2"/>
+    </linearGradient>
+
+    <linearGradient id="ravenShade" x1="182" y1="98" x2="94" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#9CFFDB"/>
+      <stop offset="0.45" stop-color="#27D9AE"/>
+      <stop offset="1" stop-color="#118E87"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Midnight navy rounded square with transparent corners -->
+  <rect x="8" y="8" width="240" height="240" rx="54" ry="54" fill="url(#bgGrad)" stroke="#216374" stroke-width="4"/>
+
+<circle cx="128" cy="128" r="96" fill="none" stroke="#65F4CD" stroke-width="10" stroke-dasharray="420 184" transform="rotate(105 128 128)"/><path d="M104 193 H132 L146 165 L163 212 L178 183 H214" fill="none" stroke="#B4FFE8" stroke-linecap="round" stroke-linejoin="round" stroke-width="10"/><g transform="translate(18 0) scale(.96)">  <!-- Sculpted lower mandible & throat hackle turquoise facet -->
+  <path d="M 114,100 C 139,99 162,99 183,101 C 166,109 147,115 128,118 C 128,146 120,176 102,202 C 94,196 89,187 85,178 L 96,106 Z" fill="url(#ravenShade)"/>
+
+  <!-- Stylized raven head, overhanging corvid upper beak & swept nape plumes -->
+  <path d="M 94,66 C 130,64 166,76 190,99 C 166,98 142,99 118,101 C 109,102 104,107 101,117 C 97,140 91,164 84,180 C 72,182 58,182 46,180 C 49,166 55,154 64,144 C 54,146 44,146 36,144 C 42,108 58,80 78,70 C 83,67 88,66 94,66 Z" fill="url(#ravenMain)"/>
+
+  <!-- Crisp closed-beak cleft line -->
+  <path d="M 120,101 C 142,99 163,99 182,100" fill="none" stroke="#08152B" stroke-width="3.2" stroke-linecap="round"/>
+
+  <!-- Noble geometric raven eye aligned toward the light spot -->
+  <path d="M 94,90 L 109,84 L 118,88 C 113,95 102,97 94,90 Z" fill="#08152B"/>
+</g></svg>"""
+
 def draw_app_icon(p, size, accent="#40ff70"):
-    """Raven Watch uygulama ikonu (size x size): koyu yuvarlak kare, vurgu renkli 3/4 gösterge yayı ve
-    içinde sağa bakan kuzgun başı; gözü vurgu renginde parlar."""
-    acc = QColor(accent)
-    if not acc.isValid():
-        acc = QColor(64, 255, 112)
-    s = float(size)
-    p.save()
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    p.scale(s / 100.0, s / 100.0)
-    bg = QLinearGradient(0, 0, 0, 100)
-    bg.setColorAt(0.0, QColor(22, 28, 26))
-    bg.setColorAt(1.0, QColor(6, 9, 8))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QBrush(bg))
-    p.drawRoundedRect(QRectF(2, 2, 96, 96), 22, 22)
-    # gösterge yayı: koyu iz + vurgu (yük göstergesi gibi %75 dolu)
-    arc = QRectF(13, 13, 74, 74)
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(QPen(QColor(acc.red() // 5, acc.green() // 5, acc.blue() // 5), 7.5,
-                  Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    p.drawArc(arc, 225 * 16, -270 * 16)
-    p.setPen(QPen(acc, 7.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    p.drawArc(arc, 225 * 16, -200 * 16)
-    # kuzgun başı (sağa bakar): tepe, alın, kalın gaga, boğaz tüyleri
-    head = QPainterPath(QPointF(31, 82))
-    head.cubicTo(QPointF(24, 68), QPointF(23, 52), QPointF(30, 43))
-    head.cubicTo(QPointF(36, 35), QPointF(46, 31), QPointF(55, 33))
-    head.cubicTo(QPointF(62, 35), QPointF(66, 38), QPointF(70, 40))
-    head.lineTo(QPointF(89, 50))                     # uzun, kalın gaga (alından düz iner)
-    head.cubicTo(QPointF(80, 53), QPointF(71, 56), QPointF(63, 57))
-    head.lineTo(QPointF(60, 63))                     # dağınık boğaz tüyleri
-    head.lineTo(QPointF(55, 61))
-    head.lineTo(QPointF(56, 68))
-    head.lineTo(QPointF(51, 66))
-    head.lineTo(QPointF(51, 73))
-    head.cubicTo(QPointF(48, 76), QPointF(48, 80), QPointF(49, 82))
-    head.closeSubpath()
-    p.setPen(QPen(acc, 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    p.setBrush(QColor(10, 13, 12))
-    p.drawPath(head)
-    beak = QPainterPath(QPointF(64, 37.5))                 # dolu, kalın kuzgun gagası
-    beak.cubicTo(QPointF(72, 41), QPointF(82, 45), QPointF(89, 50))
-    beak.cubicTo(QPointF(80, 53), QPointF(71, 56), QPointF(63, 57.5))
-    beak.cubicTo(QPointF(60, 51), QPointF(60, 43), QPointF(64, 37.5))
-    beak.closeSubpath()
-    p.setPen(QPen(acc, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    p.setBrush(acc)
-    p.drawPath(beak)
-    p.setPen(QPen(QColor(10, 13, 12), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    p.drawLine(QPointF(64, 49), QPointF(84, 50.6))            # gaga ağız çizgisi
-    glow = QRadialGradient(QPointF(51, 43), 8)
-    ga = QColor(acc)
-    ga.setAlpha(150)
-    glow.setColorAt(0.0, ga)
-    glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QBrush(glow))
-    p.drawEllipse(QPointF(51, 43), 8, 8)
-    p.setBrush(acc)
-    p.drawEllipse(QPointF(51, 43), 3.4, 3.4)
-    p.restore()
+    from PySide6.QtSvg import QSvgRenderer
+    from PySide6.QtCore import QByteArray
+    QSvgRenderer(QByteArray(APP_MARK)).render(p, QRectF(0, 0, size, size))
 
 
 def app_icon_image(size, accent="#40ff70"):
@@ -8680,7 +8728,7 @@ def write_app_icon_files(accent="#40ff70"):
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
         blobs = []
-        for sz in (16, 24, 32, 48, 64, 256):
+        for sz in (16, 24, 32, 48, 64, 128, 256):
             ba = QByteArray()
             buf = QBuffer(ba)
             buf.open(QIODevice.OpenModeFlag.WriteOnly)
@@ -9638,7 +9686,7 @@ class FullscreenDash(QWidget):
         self.c_border = QColor(255, 255, 255, 26) if theme == "mica" else QColor(pal["border_strong"])
         self.c_track = QColor(255, 255, 255, 22) if theme == "mica" else QColor(pal["surface_hi"])
         self.c_grid = QColor(255, 255, 255, 18)
-        warm = theme in ("edna", "mica")
+        warm = theme in ("edna", "mica") or theme in STUDIO
 
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -10351,7 +10399,7 @@ def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)  # geçmiş penceresini kapatmak paneli kapatmasın
     app.setWindowIcon(app_icon())
-    if not snapshot and not os.path.exists(APP_ICON_ICO):
+    if not snapshot and (not os.path.exists(APP_ICON_ICO) or os.path.getmtime(APP_ICON_ICO) < os.path.getmtime(__file__)):
         write_app_icon_files()
     store, store_error = None, None
     cfg = load_machine_config()

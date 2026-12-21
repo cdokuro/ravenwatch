@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 from collections import defaultdict
 
-APP_VERSION = "0.6.5"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar
+APP_VERSION = "0.6.6"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar
 
 def version_key(v):
     """Sürüm karşılaştırma anahtarı. 0.4.8'e (depo adı "ravenwatch" olunca) geçmeden önceki
@@ -1852,8 +1852,10 @@ class BrowserDomainResolver:
 
         if title_map:
             self.title_to_domain = title_map
-        if store and day_counts:
-            store.record_web_visits({k: (v[0], v[1], v[2]) for k, v in day_counts.items()})
+        visits = {k: tuple(v) for k, v in day_counts.items()}
+        if store and visits:
+            store.record_web_visits(visits)
+        return visits
 
     @staticmethod
     def _accum(dom, title, ts, title_map, day_counts, url=""):
@@ -3250,6 +3252,8 @@ class PCActivityDaemon:
         self._next_poll = 0.0
         self._next_res = time.time() + 8.0
         self._next_browser = time.time() + 4.0
+        self._scan_worker = None
+        self._visits = None
         self._next_audit = time.time() + 6.0
         self._next_flush = time.time() + FLUSH_SEC
         self._next_hb = time.time() + 12.0
@@ -3560,6 +3564,32 @@ class PCActivityDaemon:
             except OSError:
                 pass
 
+    def _poll_browser_async(self, now):
+        # Copying and querying large browser databases must not block WM_HOTKEY.
+        # Only the daemon thread writes to the activity store.
+        if self._scan_worker is not None:
+            if self._scan_worker.is_alive():
+                return
+            self._scan_worker = None
+            visits, self._visits = self._visits, None
+            if visits:
+                try:
+                    self.store.record_web_visits(visits)
+                except Exception:
+                    pass
+        if now < self._next_browser:
+            return
+        self._next_browser = now + POLL_BROWSER_SEC
+
+        def scan():
+            try:
+                self._visits = self.browser.refresh(days_back=7)
+            except Exception:
+                self._visits = None
+
+        self._scan_worker = threading.Thread(target=scan, daemon=True)
+        self._scan_worker.start()
+
     def step(self):
         now = time.time()
         if os.path.isfile(HUD_TOGGLE_FLAG):
@@ -3574,12 +3604,7 @@ class PCActivityDaemon:
             self._check_auto_hud(now)
             self._check_pending_notify()
 
-        if now >= self._next_browser:
-            self._next_browser = now + POLL_BROWSER_SEC
-            try:
-                self.browser.refresh(self.store, days_back=7)
-            except Exception:
-                pass
+        self._poll_browser_async(now)
 
         if now >= self._next_res:
             self._next_res = now + POLL_RESOURCE_SEC
