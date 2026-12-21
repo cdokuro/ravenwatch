@@ -3710,6 +3710,17 @@ THEME_INFO = {
     "kutup": ("Kutup Işığı", "#65F2D0"),
     "kehribar": ("Kehribar", "#FFC36B"),
 }
+# Arayüz (yerleşim ve gösterge takımı) temadan bağımsızdır: her arayüz her renk temasıyla kullanılabilir.
+INTERFACES = ("klasik", "dijital", "analog", "radar", "konsol")
+INTERFACE_INFO = {
+    "klasik": "▦ Klasik",
+    "dijital": "📈 Dijital (canlı grafik)",
+    "analog": "⏲️ Analog (ibreli saatler)",
+    "radar": "◎ Radar (iç içe halkalar)",
+    "konsol": "⌨️ Konsol (terminal)",
+}
+# Eski sürümlerde Kutup / Kehribar seçimi yerleşimi de belirliyordu; ilk açılışta aynı görünüm korunur.
+LEGACY_THEME_UI = {"kutup": "dijital", "kehribar": "analog"}
 
 
 def theme_default_accent(theme):
@@ -5912,7 +5923,7 @@ def show_shortcuts_guide(parent=None, accent_hex="#40ff70", theme="klasik"):
     guide_html = f"""
     <div style="line-height:1.55;">
       <p><b style="color:{acc};">🖱️ PANEL KONTROLLERİ &amp; FARE KISAYOLLARI</b><br>
-      • <b>Sol Üst Ayarlar Çarkı (⚙) veya Sağ Tık:</b> Ayarlar, Tema Rengi, Oyun Geçmişi, PC Karşılaştırma ve MangoHud menüsünü açar.<br>
+      • <b>Sol Üst Ayarlar Çarkı (⚙) veya Sağ Tık:</b> Ayarlar, Tema, Arayüz, Oyun Geçmişi, PC Karşılaştırma ve MangoHud menüsünü açar.<br>
       • <b>Sol Tık + Sürükle:</b> Paneli ekranda istediğin yere taşır (konumu otomatik kaydedilir).<br>
       • <b>Fare Tekerleği (Yukarı / Aşağı):</b> Panelin boyutunu büyütür veya küçültür (<code>%70 – %150</code>).<br>
       • <b>Ctrl + Fare Tekerleği:</b> <b>Arka Plan &amp; Çizgi Saydamlığını</b> ayarlar (<code>%0 Tam Şeffaf – %100 Opak</code>).<br>
@@ -6020,15 +6031,19 @@ class StudioPanel:
     def __init__(self, hud, painter, accent, text, surface, track, edge):
         self.p, self.hud = painter, hud
         self.ink, self.text, self.surface, self.track, self.edge = accent, text, surface, track, edge
-        self.dim = QColor(STUDIO[hud.theme][7])
-        self.analog = hud.theme == "kehribar"
+        self.dim = QColor(STUDIO[hud.theme][7] if hud.theme in STUDIO
+                          else theme_palette(hud.theme, hud.accent_hex)["text_dim"])
+        self.ui = getattr(hud, "ui", "dijital")
+        self.analog = self.ui == "analog"
+        self.mono = self.ui == "konsol"
         self.t = hud.telemetry
 
     def label(self, x, y, w, h, value, size, color=None, side=0):
         p = self.p
         f = QFont("Georgia" if self.analog and size >= 22 else
-                  "Consolas" if self.analog else "Segoe UI")
-        f.setWeight(QFont.Weight.Bold if self.analog else QFont.Weight.DemiBold)
+                  "Consolas" if self.analog or self.mono else
+                  "Bahnschrift" if self.ui == "radar" else "Segoe UI")
+        f.setWeight(QFont.Weight.Bold if self.analog or self.mono else QFont.Weight.DemiBold)
         for px in range(size, 9, -1):
             f.setPixelSize(px)
             p.setFont(f)
@@ -6076,11 +6091,236 @@ class StudioPanel:
             p.fillRect(QRectF(x,y,w,5),self.track)
             p.fillRect(QRectF(x,y,w*pct/100,5),ink)
 
-    def draw(self):
+    # ---- ortak parçalar (Radar / Konsol) ---------------------------------------------
+    def _values(self):
+        t, sm = self.t, self.hud.summary
+        return ((sm["avg_fps"],sm["low1"],sm["low01"],sm.get("avg_ft")) if sm else
+                (t.fps,t.fps_low,t.fps_avg,t.frametime_ms))
+
+    def _stats_row(self, low, avg, ft, y=248):
+        sm = self.hud.summary
+        stats = [("1% LOW",_num(low)),("0.1% LOW" if sm else "ORTALAMA",_num(avg)),
+                 ("KARE SÜRESİ",_num(ft,1," ms"))]
+        for i,(key,val) in enumerate(stats):
+            x=12+122*i
+            self.label(x,y,122,18,key,12,self.dim)
+            self.label(x,y+18,122,32,val,23)
+
+    def _bottom(self):
+        t = self.t
+        self.label(16,646,180,28,t.ram_speed_label or "SİSTEM",14,self.dim,-1)
+        self.label(196,646,178,28,"PSU  "+_num(t.psu_watt,0," W"),17,self.ink,1)
+
+    def arc(self, cx, cy, r, width, pct, ink):
+        """Altı açık 270° halka: iz + doluluk (yuvarlak uçlu)."""
+        p = self.p
+        rect = QRectF(cx-r, cy-r, 2*r, 2*r)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(self.track, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawArc(rect, 225*16, -270*16)
+        pct = max(0.0, min(100.0, float(pct or 0)))
+        if pct > 0.5:
+            p.setPen(QPen(ink, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(rect, 225*16, int(-270*16*pct/100))
+
+    def dot(self, x, y, r, color):
+        self.p.setPen(Qt.PenStyle.NoPen)
+        self.p.setBrush(color)
+        self.p.drawEllipse(QPointF(x, y), r, r)
+
+    def _mono(self, size):
+        f = QFont("Consolas")
+        f.setStyleHint(QFont.StyleHint.Monospace)
+        f.setWeight(QFont.Weight.Bold)
+        f.setPixelSize(size)
+        return f
+
+    def blocks(self, x, y, cells, pct, ink, size=15):
+        """Terminal çubuğu: [█████░░░] — dolu kısım vurgu, boş kısım iz renginde."""
+        p = self.p
+        p.setFont(self._mono(size))
+        fm = p.fontMetrics()
+        pct = max(0.0, min(100.0, float(pct or 0)))
+        on = int(round(cells*pct/100))
+        parts = (("[",self.dim),("█"*on,ink),("░"*(cells-on),self.track),("]",self.dim))
+        for txt,col in parts:
+            if txt:
+                p.setPen(col)
+                p.drawText(QPointF(x, y+fm.ascent()), txt)
+                x += fm.horizontalAdvance(txt)
+        return x
+
+    @staticmethod
+    def spark(values, n):
+        """Son n değeri ▁▂▃▄▅▆▇█ karakterleriyle çizer."""
+        vals = [v for v in values if v is not None][-n:]
+        if not vals:
+            return ""
+        lo, hi = min(vals), max(vals)
+        span = (hi - lo) or 1.0
+        return "".join("▁▂▃▄▅▆▇█"[min(7, int((v-lo)/span*7.999))] for v in vals)
+
+    # ---- Radar: iç içe halkalar ---------------------------------------------------------
+    def draw_radar(self):
         p,t,hud = self.p,self.t,self.hud
         sm,bt = hud.summary,hud.bench_title()
-        fps,low,avg,ft = ((sm["avg_fps"],sm["low1"],sm["low01"],sm.get("avg_ft")) if sm else
-                          (t.fps,t.fps_low,t.fps_avg,t.frametime_ms))
+        fps,low,avg,ft = self._values()
+        sec = secondary_accent(self.ink)
+        p.save()
+        hud._draw_settings_gear_icon(p,15,15,5.2,self.ink,hud.dots_hover)
+        self.label(36,1,318,29,bt[0] if bt else "SON OYUN" if sm else "RADAR",14,
+                   QColor("#ff7768") if bt else self.dim)
+        cx, cy = 195, 150
+        limit = max(120, math.ceil((fps or 0)/60)*60)
+        # dış ölçek noktaları (her %10'da bir), FPS halkası ve GPU / CPU halkaları
+        for k in range(11):
+            ang = math.radians(225 - 27*k)
+            lit = fps is not None and 100*fps/limit >= k*10
+            self.dot(cx+119*math.cos(ang), cy-119*math.sin(ang), 2.6 if k % 5 == 0 else 1.8,
+                     self.ink if lit else self.track)
+        self.arc(cx,cy,106,11,None if fps is None else 100*fps/limit,self.ink)
+        self.arc(cx,cy,88,7,t.gpu_load,QColor(self.ink).lighter(125))
+        self.arc(cx,cy,74,7,t.cpu_load,sec)
+        self.label(cx-66,cy-52,132,58,_num(fps),50)
+        self.label(cx-60,cy+6,120,20,("ORT. FPS" if sm else "FPS")+f" / {limit}",14,self.ink)
+        # halkaların içinde küçük gösterge anahtarı (orta halka GPU, iç halka CPU)
+        for i,(name,col,val) in enumerate((("GPU",QColor(self.ink).lighter(125),t.gpu_load),
+                                            ("CPU",sec,t.cpu_load))):
+            x = cx-52+i*54
+            self.dot(x,cy+36,3.5,col)
+            self.label(x+6,cy+27,46,18,f"{name} {_num(val,0,'%')}",11,self.text,-1)
+        self._stats_row(low,avg,ft)
+        devices = [
+            ("GPU",t.gpu_name,t.gpu_load,t.gpu_temp,t.gpu_watt,_num(t.gpu_mhz,0," MHz"),self.ink),
+            ("CPU",t.cpu_name,t.cpu_load,t.cpu_temp,t.cpu_watt,_num(t.cpu_ghz,2," GHz"),sec)]
+        for i,(name,model,load,temp,power,clock,ink) in enumerate(devices):
+            y = 308+i*111
+            p.setPen(QPen(self.edge,1))
+            p.setBrush(self.surface)
+            p.drawRoundedRect(QRectF(12,y,366,103),51,51)
+            self.arc(62,y+51,34,7,load,ink)
+            self.label(34,y+36,56,30,_num(load,0,"%"),19)
+            heat = temp_color(temp, self.text, True)
+            self.label(112,y+8,250,22,name+"   "+(model or ""),15,ink,-1)
+            self.label(112,y+32,250,20,_num(temp or None,0," °C")+"    "+_num(power,0," W")+"    "+clock,14,heat,-1)
+            if i and t.core_loads:
+                # çekirdekler: yüke göre büyüyen radar izleri
+                n = len(t.core_loads)
+                step = 236/max(1,n-1)
+                for j,v in enumerate(t.core_loads):
+                    v = min(100,v or 0)
+                    col = QColor(ink)
+                    col.setAlpha(int(70+185*v/100))
+                    self.dot(118+j*step,y+76,1.6+4.2*v/100,col)
+            else:
+                self.label(112,y+64,250,22,_num(t.fan_rpm,0," RPM")+"  ·  "+_num(t.gpu_mem_mhz,0," MHz VRAM"),13,self.dim,-1)
+        memory=[("VRAM",t.vram_pct,t.vram_used_mb/1024,t.vram_total_mb/1024),
+                ("RAM",t.ram_pct,t.ram_used_gb,t.ram_total_gb)]
+        for i,(name,pct,used,total) in enumerate(memory):
+            x, y0 = 12+188*i, 562
+            col = tier_color(pct,self.ink,True)
+            self.arc(x+30,y0,24,6,pct,col)
+            self.label(x+12,y0-11,36,22,_num(pct,0,"%"),13)
+            self.label(x+64,y0-24,116,22,name,14,self.ink,-1)
+            self.label(x+64,y0-2,116,22,f"{used:.1f} / {total:.0f} GB",14,self.text,-1)
+        # kare süresi: nokta bulutu
+        self.label(16,604,120,24,"KARE SÜRESİ",12,self.dim,-1)
+        vals = [v for v in list(t.ft_hist)[-48:] if v is not None]
+        if not sm and len(vals) > 1:
+            lo, hi = min(vals), max(vals)
+            span = (hi-lo) or 1.0
+            for j,v in enumerate(vals):
+                spike = v > (sum(vals)/len(vals))*1.6
+                self.dot(140+j*228/47, 630-20*(v-lo)/span, 2.4 if spike else 1.6,
+                         QColor("#ff7768") if spike else self.ink)
+        self._bottom()
+        p.restore()
+
+    # ---- Konsol: terminal görünümü ------------------------------------------------------
+    def draw_konsol(self):
+        p,t,hud = self.p,self.t,self.hud
+        sm,bt = hud.summary,hud.bench_title()
+        fps,low,avg,ft = self._values()
+        sec = secondary_accent(self.ink)
+        p.save()
+        # tarama çizgileri
+        scan = QColor(self.track)
+        scan.setAlpha(int(70*hud.opacity))
+        for y in range(0,682,4):
+            p.fillRect(QRectF(0,y,390,1),scan)
+        hud._draw_settings_gear_icon(p,15,15,5.2,self.ink,hud.dots_hover)
+        p.setFont(self._mono(14))
+        p.setPen(QColor("#ff7768") if bt else self.ink)
+        head = ("> "+bt[0]) if bt else "> raven://son-oyun" if sm else "> raven://performans"
+        p.drawText(QRectF(36,1,340,29),Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter,
+                   p.fontMetrics().elidedText(head+" _",Qt.TextElideMode.ElideRight,340))
+
+        def bracket(r):
+            p.setPen(QPen(self.ink,2))
+            for (x,y,dx,dy) in ((r.left(),r.top(),1,1),(r.right(),r.top(),-1,1),
+                                (r.left(),r.bottom(),1,-1),(r.right(),r.bottom(),-1,-1)):
+                p.drawLine(QPointF(x,y),QPointF(x+12*dx,y))
+                p.drawLine(QPointF(x,y),QPointF(x,y+12*dy))
+        bracket(QRectF(10,34,370,204))
+        self.label(22,38,210,84,_num(fps),72,self.ink,-1)
+        self.label(232,52,138,26,"ORT.FPS" if sm else "FPS",20,self.dim,1)
+        self.label(232,80,138,22,"lim "+_num(max(120, math.ceil((fps or 0)/60)*60)),13,self.dim,1)
+        if sm:
+            self.label(22,130,346,96,fmt_duration(sm["duration_s"],True),28)
+        else:
+            data = [v[0] for v in list(t.fps_hist)[-56:] if v[0] is not None]
+            if len(data) < 2:
+                self.label(22,130,346,96,"oyun bekleniyor_",15,self.dim)
+            else:
+                top = max(1,max(data))
+                bw = 346/56
+                for j,v in enumerate(data):
+                    lvl = max(1,round(8*v/top))      # 8 basamaklı blok yüksekliği
+                    h = lvl*11
+                    p.fillRect(QRectF(22+j*bw,226-h,bw-1.5,h),self.ink if j < len(data)-1 else self.text)
+        self._stats_row(low,avg,ft)
+        devices = [
+            ("GPU",t.gpu_name,t.gpu_load,t.gpu_temp,t.gpu_watt,_num(t.gpu_mhz,0,"MHz"),self.ink),
+            ("CPU",t.cpu_name,t.cpu_load,t.cpu_temp,t.cpu_watt,_num(t.cpu_ghz,2,"GHz"),sec)]
+        for i,(name,model,load,temp,power,clock,ink) in enumerate(devices):
+            y = 306+i*112
+            bracket(QRectF(10,y,370,104))
+            self.label(20,y+4,250,22,f"[{name}] {model or '—'}",15,ink,-1)
+            self.label(270,y+2,100,28,_num(load,0,"%"),24,self.text,1)
+            self.blocks(20,y+32,24,load,ink,15)
+            heat = temp_color(temp, self.text, True)
+            self.label(20,y+54,350,20,f"TMP {_num(temp or None,0,'°C')}  PWR {_num(power,0,'W')}  CLK {clock}",14,heat,-1)
+            if i and t.core_loads:
+                p.setFont(self._mono(16))
+                p.setPen(ink)
+                cores = "".join("▁▂▃▄▅▆▇█"[min(7,int((v or 0)/12.5))] for v in t.core_loads)
+                p.drawText(QRectF(20,y+76,350,24),Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter,"CORE "+cores)
+            else:
+                self.label(20,y+76,350,22,f"FAN {_num(t.fan_rpm,0,'rpm')}  VRAM {_num(t.gpu_mem_mhz,0,'MHz')}",14,self.dim,-1)
+        memory=[("VRAM",t.vram_pct,t.vram_used_mb/1024,t.vram_total_mb/1024),
+                ("RAM ",t.ram_pct,t.ram_used_gb,t.ram_total_gb)]
+        for i,(name,pct,used,total) in enumerate(memory):
+            y = 538+i*28
+            self.label(20,y,48,22,name,14,self.ink,-1)
+            self.blocks(68,y+2,14,pct,tier_color(pct,self.ink,True),14)
+            self.label(240,y,130,22,f"{used:.1f}/{total:.0f}G {_num(pct,0,'%')}",14,self.text,1)
+        self.label(20,600,40,24,"FT",14,self.dim,-1)
+        if not sm and len(t.ft_hist) > 1:
+            p.setFont(self._mono(16))
+            p.setPen(self.ink)
+            p.drawText(QRectF(52,600,320,24),Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter,
+                       self.spark(list(t.ft_hist),30))
+        self._bottom()
+        p.restore()
+
+    def draw(self):
+        if self.ui == "radar":
+            return self.draw_radar()
+        if self.mono:
+            return self.draw_konsol()
+        p,t,hud = self.p,self.t,self.hud
+        sm,bt = hud.summary,hud.bench_title()
+        fps,low,avg,ft = self._values()
         p.save()
         hud._draw_settings_gear_icon(p,15,15,5.2,self.ink,hud.dots_hover)
         self.label(36,1,318,29,bt[0] if bt else "SON OYUN" if sm else
@@ -6203,6 +6443,9 @@ class HudWindow(QWidget):
         self.theme = self.settings.value("theme", "klasik", type=str)
         if self.theme not in THEMES:
             self.theme = "klasik"
+        self.ui = self.settings.value("ui", "", type=str)
+        if self.ui not in INTERFACES:
+            self.ui = LEGACY_THEME_UI.get(self.theme, "klasik")
         self.header_h = HEADER_H if self.show_clock else 0
         self.telem_h = TELEM_H if self.show_telem else 0
         self.base_h = 792 + self.header_h + self.telem_h
@@ -6268,6 +6511,7 @@ class HudWindow(QWidget):
         self.settings.setValue("opacity", self.opacity)
         self.settings.setValue("accent_color", self.accent_hex)
         self.settings.setValue("theme", self.theme)
+        self.settings.setValue("ui", self.ui)
         self.settings.setValue("show_clock", self.show_clock)
         self.settings.setValue("show_telem", self.show_telem)
         for k, v in self.overlay.items():
@@ -6498,6 +6742,14 @@ class HudWindow(QWidget):
         self._sync_history_theme()
         self.update()
 
+    def set_ui(self, name):
+        """Arayüzü (yerleşim / gösterge takımı) değiştirir; seçili renk teması ve vurgu rengi aynen kalır."""
+        self.ui = name if name in INTERFACES else "klasik"
+        self.save_settings()
+        if self._dash_visible():
+            self.full_dash.update()
+        self.update()
+
     def _update_rect(self):
         return QRectF(8, 742 + self.telem_h, 374, 26)
 
@@ -6557,6 +6809,17 @@ class HudWindow(QWidget):
             tgroup.addAction(ta)
             ta.triggered.connect(lambda _=False, k=key: self.set_theme(k))
             theme_acts.append((key, ta))
+        usub = self._submenu(menu, "🧩 Arayüz")
+        ugroup = QActionGroup(usub)
+        ugroup.setExclusive(True)
+        ui_acts = []
+        for key in INTERFACES:
+            ua = usub.addAction(INTERFACE_INFO[key])
+            ua.setCheckable(True)
+            ua.setChecked(self.ui == key)
+            ugroup.addAction(ua)
+            ua.triggered.connect(lambda _=False, k=key: self.set_ui(k))
+            ui_acts.append((key, ua))
         act_clock = menu.addAction("🕒 Saat ve Tarih Şeridi")
         act_clock.setCheckable(True)
         act_clock.setChecked(self.show_clock)
@@ -6580,6 +6843,8 @@ class HudWindow(QWidget):
         def sync_colors():
             for key, ta in theme_acts:
                 ta.setChecked(self.theme == key)
+            for key, ua in ui_acts:
+                ua.setChecked(self.ui == key)
             act_clock.setChecked(self.show_clock)
             act_telem.setChecked(self.show_telem)
             cur = self.accent_hex.lower()
@@ -6891,7 +7156,7 @@ class HudWindow(QWidget):
                        pos.y() * self.base_h / max(1, self.height()) - self.header_h)
 
     def _on_anim(self):
-        if self._check_stop() or not self.isVisible() or self.theme in STUDIO:
+        if self._check_stop() or not self.isVisible() or self.ui != "klasik":
             return
         sx = self.width() / float(self.base_w)
         sy = self.height() / float(self.base_h)
@@ -7529,7 +7794,7 @@ class HudWindow(QWidget):
             self._draw_header(p, W, hh, edna, green, white, QColor(190, 200, 195))
             p.translate(0, hh)       # asıl panel içeriği şeridin altından başlar
 
-        if self.theme in STUDIO:
+        if self.ui != "klasik":
             StudioPanel(self, p, green, white, bg_cell, green_dim, border_outer).draw()
             self._footer(p, green, white, grid_col)
             p.end()
@@ -7902,7 +8167,7 @@ class HudWindow(QWidget):
         # =====================================================================
         # ROW 4 (BOTTOM FOOTER): Active Game on Right Screen / Brand Signature
         # =====================================================================
-        if self.theme in STUDIO:
+        if self.ui != "klasik":
             # Discreet signature below the game name: aurora ribbons or stepped brass inlay.
             tint = QColor(green)
             tint.setAlpha(int(90 * self.opacity))
@@ -7912,7 +8177,13 @@ class HudWindow(QWidget):
             for offset in (3, 7):
                 y = H - hh - offset
                 path = QPainterPath(QPointF(3, y))
-                if self.theme == "kutup":
+                if self.ui == "konsol":
+                    p.setPen(QPen(tint, 1.2, Qt.PenStyle.DashLine))
+                    path.lineTo(W-3, y)
+                elif self.ui == "radar":
+                    p.setPen(QPen(tint, 1.6, Qt.PenStyle.DotLine))
+                    path.quadTo(W/2, y-10, W-3, y)
+                elif self.ui == "dijital":
                     path.cubicTo(W*.35, y-24, W*.6, y+13, W-3, y-9)
                 else:
                     for x, dy in ((.39,0),(.41,-7),(.59,-7),(.61,0),(1,0)):
@@ -9306,7 +9577,7 @@ class FullscreenDash(QWidget):
         self.phase = 0.0
         self.fan_angle = 0.0
         self._xf = (0.0, 0.0, 1.0)          # (ofset x, ofset y, ölçek) — mantıksal 1920x1080 -> pencere
-        self._layout_instruments(hud.theme)
+        self._layout_instruments(getattr(hud, "ui", "klasik"))
         self.gpu_rot = pulse_default_rot()
         try:
             vals = [float(v) for v in str(hud.settings.value("dash_gpu_rot", "") or "").split(",")]
@@ -9490,9 +9761,10 @@ class FullscreenDash(QWidget):
                 return True
         return False
 
-    def _layout_instruments(self, theme):
-        self._layout_theme = theme
-        self._columns = {"kehribar": (572, 28, 1372), "kutup": (1112, 28, 572)}.get(theme, (28, 828, 1372))
+    def _layout_instruments(self, ui):
+        self._layout_ui = ui
+        self._columns = {"analog": (572, 28, 1372), "dijital": (1112, 28, 572),
+                         "radar": (572, 1372, 28), "konsol": (28, 1372, 828)}.get(ui, (28, 828, 1372))
         _, gpu_x, cpu_x = self._columns
         self.ART_RECTS = (QRectF(1822, 50, 48, 48),      # yenile düğmesi (dönerken)
                           QRectF(gpu_x+4, 172, 268, 162),    # GPU kartı görseli (3B, döndürülebilir)
@@ -9744,10 +10016,16 @@ class FullscreenDash(QWidget):
 
     # --- çizim yardımcıları ----------------------------------------------------------
     def _font(self, size, weight=QFont.Weight.Black):
-        k = (size, weight)
+        ui = getattr(self.hud, "ui", "klasik")
+        k = (size, weight, ui)
         f = self._font_cache.get(k)
         if f is None:
             f = make_font(size, weight)
+            if ui in ("konsol", "radar"):
+                f.setFamilies(["Consolas", "Cascadia Mono", "DejaVu Sans Mono"] if ui == "konsol"
+                              else ["Bahnschrift", *UI_FAMILIES])
+                if ui == "konsol":
+                    f.setWeight(QFont.Weight.Bold)
             self._font_cache[k] = f
         return f
 
@@ -9760,13 +10038,31 @@ class FullscreenDash(QWidget):
     def _card(self, p, r, title=None, sub=None):
         p.setPen(QPen(self.c_border, 1.2))
         p.setBrush(self.c_card)
-        if self.hud.theme == "kehribar":
+        ui = self.hud.ui
+        if ui == "analog":
             p.drawRect(r)
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(self.c_track, 1))
             p.drawRect(r.adjusted(5,5,-5,-5))
+        elif ui == "konsol":
+            # köşe parantezli düz terminal kutusu
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRect(r)
+            p.setPen(QPen(self.c_accent, 2.5))
+            for (x, y, dx, dy) in ((r.left(), r.top(), 1, 1), (r.right(), r.top(), -1, 1),
+                                   (r.left(), r.bottom(), 1, -1), (r.right(), r.bottom(), -1, -1)):
+                p.drawLine(QPointF(x, y), QPointF(x + 22 * dx, y))
+                p.drawLine(QPointF(x, y), QPointF(x, y + 22 * dy))
+            if title:
+                title = "> " + title.replace("I", "ı").replace("İ", "i").lower()
+        elif ui == "radar":
+            p.drawRoundedRect(r, 34, 34)
+            # sol üst köşede vurgu yayı
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(self.c_accent, 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(QRectF(r.x(), r.y(), 68, 68), 100 * 16, 70 * 16)
         else:
-            radius = 26 if self.hud.theme == "kutup" else 14
+            radius = 26 if ui == "dijital" else 14
             p.drawRoundedRect(r, radius, radius)
         if title:
             self._text(p, QRectF(r.x() + 24, r.y() + 14, r.width() - 48, 30), title, 13, self.c_accent)
@@ -9775,11 +10071,41 @@ class FullscreenDash(QWidget):
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, QFont.Weight.DemiBold)
 
     def _ring(self, p, cx, cy, r, pct, color, label, value_txt):
-        if self.hud.theme == "kehribar":
+        ui = self.hud.ui
+        if ui == "analog":
             instrument(p, cx, cy+4, r, pct, color, self.c_border)
             self._text(p, QRectF(cx-r,cy+13,2*r,40), value_txt,22,self.c_text,Qt.AlignmentFlag.AlignCenter)
             return
-        if self.hud.theme == "kutup":
+        if ui == "radar":
+            # iç içe nokta halkası: 36 nokta yüke göre yanar, içte ince iz halkası
+            v = max(0.0, min(100.0, float(pct or 0)))
+            p.setPen(Qt.PenStyle.NoPen)
+            for k in range(36):
+                ang = math.radians(225 - 270 * k / 35)
+                lit = v >= 100 * k / 35 and v > 0.5
+                p.setBrush(color if lit else self.c_track)
+                p.drawEllipse(QPointF(cx + r * math.cos(ang), cy - r * math.sin(ang)), 4 if k % 5 == 0 else 3,
+                              4 if k % 5 == 0 else 3)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(self.c_track, 2))
+            p.drawEllipse(QPointF(cx, cy), r * 0.72, r * 0.72)
+            self._text(p, QRectF(cx - r, cy - r * 0.42, 2 * r, r * 0.7), value_txt, int(r * 0.30), self.c_text,
+                       Qt.AlignmentFlag.AlignCenter)
+            self._text(p, QRectF(cx - r, cy + r * 0.26, 2 * r, r * 0.32), label, int(r * 0.11), color,
+                       Qt.AlignmentFlag.AlignCenter, QFont.Weight.Bold)
+            return
+        if ui == "konsol":
+            # iri tek aralıklı değer + 12 hücreli blok çubuk
+            self._text(p, QRectF(cx - r - 20, cy - 62, 2 * r + 40, 60), value_txt, 34, color, Qt.AlignmentFlag.AlignCenter)
+            cells, v = 12, max(0.0, min(100.0, float(pct or 0)))
+            on = int(round(cells * v / 100))
+            cw = (2 * r + 30) / cells
+            for k in range(cells):
+                p.fillRect(QRectF(cx - r - 15 + k * cw, cy + 8, cw - 3, 22), color if k < on else self.c_track)
+            self._text(p, QRectF(cx - r - 20, cy + 34, 2 * r + 40, 22), "> " + label.replace("I", "ı").replace("İ", "i").lower(), 12, self.c_dim,
+                       Qt.AlignmentFlag.AlignCenter, QFont.Weight.Bold)
+            return
+        if ui == "dijital":
             self._text(p, QRectF(cx-r,cy-66,2*r,65), value_txt,36,color,Qt.AlignmentFlag.AlignCenter)
             series = self.h_gpu_load if self.GPU_BOX.left() <= cx <= self.GPU_BOX.right() else self.h_cpu_load
             area = QRectF(cx-r, cy+12, 2*r, 48)
@@ -9801,6 +10127,25 @@ class FullscreenDash(QWidget):
                    Qt.AlignmentFlag.AlignCenter, QFont.Weight.Bold)
 
     def _bar(self, p, r, pct, color):
+        ui = self.hud.ui
+        if ui in ("konsol", "radar"):
+            # Konsol: kare hücreler, Radar: nokta dizisi
+            v = max(0.0, min(100.0, float(pct or 0)))
+            p.setPen(Qt.PenStyle.NoPen)
+            if ui == "konsol":
+                cells = max(8, int(r.width() / 16))
+                cw = r.width() / cells
+                on = int(round(cells * v / 100))
+                for k in range(cells):
+                    p.fillRect(QRectF(r.x() + k * cw, r.y(), cw - 3, r.height()), color if k < on else self.c_track)
+            else:
+                d = max(4.0, r.height())
+                n = max(6, int(r.width() / (d * 1.6)))
+                gap = (r.width() - d) / max(1, n - 1)
+                for k in range(n):
+                    p.setBrush(color if v > 0.5 and k <= (n - 1) * v / 100 else self.c_track)
+                    p.drawEllipse(QRectF(r.x() + k * gap, r.y() + (r.height() - d) / 2, d, d))
+            return
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(self.c_track)
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
@@ -9941,8 +10286,8 @@ class FullscreenDash(QWidget):
 
         # ---------------- FPS kartı ----------------
         # Keep the lower interactive row fixed; only the upper instruments change places.
-        if self._layout_theme != theme:
-            self._layout_instruments(theme)
+        if self._layout_ui != hud.ui:
+            self._layout_instruments(hud.ui)
         fps_x, gpu_x, cpu_x = self._columns
         r = QRectF(fps_x, 144, 780, 520)
         game = t.game_name or ""

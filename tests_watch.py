@@ -47,6 +47,10 @@ class WatchTests(unittest.TestCase):
             themes = next(a.menu() for a in menu.actions() if "Tema" in a.text())
             dash = ui["FullscreenDash"](hud)
             dash.resize(1280,720)
+            layouts = next(a.menu() for a in menu.actions() if "Arayüz" in a.text())
+            self.assertEqual([a.text() for a in layouts.actions()],
+                             [ui["INTERFACE_INFO"][k] for k in ui["INTERFACES"]])
+            gpu_left = {"klasik": 846, "dijital": 46, "analog": 46, "radar": 1390, "konsol": 1390}
             for key in ("kutup", "kehribar", "klasik", "edna", "mica"):
                 title = ui["THEME_INFO"][key][0]
                 next(a for a in themes.actions() if a.text() == title).trigger()
@@ -54,14 +58,18 @@ class WatchTests(unittest.TestCase):
                 pal = ui["theme_palette"](key, hud.accent_hex)
                 self.assertTrue(ui["QColor"](pal["text"]).isValid())
                 hud.accent_hex = "#73eaca"
-                for fps in (None, 144):
-                    hud.telemetry.fps = fps
-                    dash.sample(hud.telemetry)
-                    self.assertFalse(hud.grab().isNull())
-                    self.assertFalse(dash.grab().isNull())
-                self.assertTrue(dash._gpu_hit(dash.GPU_BOX.center()))
-                self.assertTrue(dash.ART_RECTS[1].contains(dash.GPU_BOX))
-                self.assertEqual(dash.GPU_BOX.left(), 46 if key in ui["STUDIO"] else 846)
+                # her renk teması her arayüzle çalışır; arayüz seçimi temayı değiştirmez
+                for layout in ui["INTERFACES"]:
+                    next(a for a in layouts.actions() if a.text() == ui["INTERFACE_INFO"][layout]).trigger()
+                    self.assertEqual((hud.ui, hud.theme), (layout, key))
+                    for fps in (None, 144):
+                        hud.telemetry.fps = fps
+                        dash.sample(hud.telemetry)
+                        self.assertFalse(hud.grab().isNull())
+                        self.assertFalse(dash.grab().isNull())
+                    self.assertTrue(dash._gpu_hit(dash.GPU_BOX.center()))
+                    self.assertTrue(dash.ART_RECTS[1].contains(dash.GPU_BOX))
+                    self.assertEqual(dash.GPU_BOX.left(), gpu_left[layout])
             self.assertFalse(ui["app_icon"]().isNull())
         finally:
             hud.shutdown()
