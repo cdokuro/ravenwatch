@@ -18,7 +18,7 @@ import time
 import math
 from collections import deque
 
-APP_VERSION = "0.6.11"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
+APP_VERSION = "0.6.12"  # MAJOR.MINOR.PATCH — v1.0.0 yalnızca sahibi "tam oldu" deyince çıkar; eski 4.x numaraları bundan ESKİ sayılır (bkz. version_key)
 
 def version_key(v):
     """Sürüm karşılaştırma anahtarı. 0.4.8'e (depo adı "ravenwatch" olunca) geçmeden önceki
@@ -116,14 +116,14 @@ MANGOHUD_STALE_SEC = 3.0
 LOG_NAME_RE = re.compile(r"^(.+?)_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.csv$")
 FPS_WINDOW_ROWS = 600  # log_interval=100 ms -> son ~60 sn
 
-# XWayland (xcb) kullanarak çoklu monitörde (HDMI-A-1) kesin konumlandırma ve Her Zaman Üstte desteği sağla
+# XWayland (xcb) kullanarak çoklu monitörde kesin konumlandırma ve Her Zaman Üstte desteği sağla
 if not IS_WIN and "QT_QPA_PLATFORM" not in os.environ:
     os.environ["QT_QPA_PLATFORM"] = "xcb"
 
 from PySide6.QtCore import Qt, QTimer, QRectF, QPointF, QRect, QPoint, QSettings
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPolygonF, QAction, QGuiApplication, QTransform,
-    QLinearGradient, QRadialGradient
+    QLinearGradient, QRadialGradient, QFontMetricsF
 )
 from PySide6.QtWidgets import QApplication, QWidget, QMenu
 
@@ -6693,7 +6693,7 @@ class HudWindow(QWidget):
         if saved_pos is not None and QGuiApplication.screenAt(saved_pos + QPoint(20, 20)) is not None:
             self.move(saved_pos)
         else:
-            self.move_to_left_hdmi_monitor()
+            self.move_to_default_spot()
 
         # Sensor update timer (500 ms)
         self.timer = QTimer(self)
@@ -6884,15 +6884,17 @@ class HudWindow(QWidget):
     def _dash_visible(self):
         return self.full_dash is not None and self.full_dash.isVisible()
 
-    def toggle_full_dash(self, on=None):
-        """Sol monitörde tam ekran panoyu aç/kapat. Açıkken küçük HUD gizlenir, kapanınca geri gelir."""
+    def toggle_full_dash(self, on=None, anchor=None):
+        """Tam ekran panoyu aç/kapat. Pano, büyütmenin yapıldığı monitörde açılır: çift tıkta tıklanan
+        nokta (anchor), kısayol/menüde HUD'un monitörü, HUD gizliyse farenin monitörü.
+        Açıkken küçük HUD gizlenir, kapanınca geri gelir."""
         if on is None:
             on = not self._dash_visible()
         if on:
             if self.full_dash is None:
                 self.full_dash = FullscreenDash(self)
             self._hud_was_visible = self.isVisible()
-            self.full_dash.open_on_left()
+            self.full_dash.open_on_screen(anchor=anchor)
             if self._hud_was_visible:
                 self.hide()
         else:
@@ -7190,23 +7192,24 @@ class HudWindow(QWidget):
         self._backdrop_on = bool(want and ok)
         self.update()
 
-    def move_to_left_hdmi_monitor(self):
-        screens = QGuiApplication.screens()
-        target_screen = None
-        for s in screens:
-            if "HDMI" in s.name().upper() or s.geometry().x() == 0:
-                target_screen = s
-                break
-        if target_screen is None and screens:
-            target_screen = min(screens, key=lambda s: s.geometry().x())
-
-        if target_screen:
-            geo = target_screen.geometry()
-            # Sol monitörün sağ-orta kısmına veya sol üstüne şık şekilde yerleştir
-            x = geo.x() + geo.width() - self.width() - 30
-            y = geo.y() + (geo.height() - self.height()) // 2
-            self.move(x, y)
-            self.save_settings()
+    def move_to_default_spot(self):
+        """Kayıtlı konum yoksa / artık bir monitörde değilse: farenin bulunduğu monitörün (yoksa birincil
+        monitörün) sağ-ortasına yerleş. Belirli bir monitör (sol / HDMI) zorlanmaz."""
+        target = None
+        try:
+            from PySide6.QtGui import QCursor
+            target = screen_at(QCursor.pos())
+        except Exception:
+            target = None
+        if target is None:
+            target = QGuiApplication.primaryScreen()
+        if target is None:
+            return
+        x, y, _, _ = fit_rect((0, 0, self.width(), self.height()), rect_tuple(target.availableGeometry()), 1, 1)
+        geo = target.availableGeometry()
+        x = max(geo.x(), geo.x() + geo.width() - self.width() - 30)
+        self.move(x, y)
+        self.save_settings()
 
     def _setup_tray(self):
         from PySide6.QtWidgets import QSystemTrayIcon
@@ -7482,7 +7485,7 @@ class HudWindow(QWidget):
             return
         self.drag_pos = None
         event.accept()
-        self.toggle_full_dash(True)
+        self.toggle_full_dash(True, anchor=event.globalPosition().toPoint())
 
     def wheelEvent(self, event):
         # Ctrl + tekerlek: saydamlık; sadece tekerlek: boyut
@@ -7534,7 +7537,6 @@ class HudWindow(QWidget):
             a.triggered.connect(callback)
         panel.addSeparator()
         self._add_opacity_menu(panel)
-        panel.addAction("Sol monitöre taşı", self.move_to_left_hdmi_monitor)
         panel.addAction("Boyutu sıfırla", lambda: self._set_scale(1.0))
         self._add_dash_settings_menu(panel)
         self._add_overlay_menu(panel)
@@ -8529,7 +8531,7 @@ class HudWindow(QWidget):
 
 
 # =============================================================================
-# TAM EKRAN PANO (sol monitör) — HUD verisinin büyük ekran görünümü
+# TAM EKRAN PANO (büyütülen monitörde) —HUD verisinin büyük ekran görünümü
 # =============================================================================
 # =============================================================================
 # DONANIM İKONLARI — ekran kartı ikonuyla (HudWindow._draw_gpu_3fan_icon) aynı çizim dili:
@@ -9764,8 +9766,58 @@ class TopAppsSampler:
         return [(name, v) for name, v in items[:n] if v.get(key, 0.0) > 0.05]
 
 
+def pick_screen_rect(rects, point):
+    """(x, y, w, h) ekran dikdörtgenlerinden noktayı içerenin sırası; hiçbiri içermiyorsa en yakını.
+    Birincil ekranın solunda / üstünde duran monitörlerin koordinatları negatiftir; kural aynıdır."""
+    if not rects:
+        return -1
+    x, y = point
+    best, best_d = 0, None
+    for i, (rx, ry, rw, rh) in enumerate(rects):
+        if rx <= x < rx + rw and ry <= y < ry + rh:
+            return i
+        dx = max(rx - x, 0, x - (rx + rw - 1))
+        dy = max(ry - y, 0, y - (ry + rh - 1))
+        if best_d is None or dx * dx + dy * dy < best_d:
+            best, best_d = i, dx * dx + dy * dy
+    return best
+
+
+def fit_rect(rect, area, min_w=640, min_h=360):
+    """Pencere dikdörtgenini monitörün kullanılabilir alanına sığdırır. Merkezi o alanda değilse
+    (başka monitörde kalmışsa) boyutu korunup alanın ortasına taşınır."""
+    x, y, w, h = (int(v) for v in rect)
+    ax, ay, aw, ah = (int(v) for v in area)
+    inside = ax <= x + w // 2 < ax + aw and ay <= y + h // 2 < ay + ah
+    w = max(min(w, aw), min(min_w, aw))
+    h = max(min(h, ah), min(min_h, ah))
+    if not inside:
+        x, y = ax + (aw - w) // 2, ay + (ah - h) // 2
+    x = min(max(x, ax), ax + aw - w)
+    y = min(max(y, ay), ay + ah - h)
+    return x, y, w, h
+
+
+def rect_tuple(r):
+    return r.x(), r.y(), r.width(), r.height()
+
+
+def screen_at(point):
+    """Global noktanın monitörü (negatif koordinatlar dahil); ekranlar arası boşlukta en yakını."""
+    screens = QGuiApplication.screens()
+    if not screens:
+        return None
+    i = pick_screen_rect([rect_tuple(s.geometry()) for s in screens], (int(point.x()), int(point.y())))
+    return screens[i]
+
+
+def widget_screen(w):
+    """Pencerenin ortasının bulunduğu monitör."""
+    return screen_at(w.frameGeometry().center())
+
+
 class FullscreenDash(QWidget):
-    """Sol monitörü kaplayan tam ekran izleme panosu. Veriyi HUD'un telemetrisinden alır,
+    """Açıldığı monitörü kaplayan tam ekran izleme panosu (HUD hangi monitördeyse orada açılır). Veriyi HUD'un telemetrisinden alır,
     son 5 dakikayı kendi geçmişinde tutar; aktif tema ve vurgu rengiyle çizilir.
     Esc / çift tık: kapat · F11: tam ekran / pencere · sağ tık: HUD menüsü (programın üstünde: görev menüsü).
     Görev çubuğunda görünmez (Tool penceresi); 'Her şeyin üstünde' ya da 'Normal pencere' olarak çalışır."""
@@ -9822,11 +9874,23 @@ class FullscreenDash(QWidget):
         self.anim_timer.timeout.connect(self._on_anim)
 
     # --- yaşam döngüsü ---------------------------------------------------------
-    def target_screen(self):
-        screens = QGuiApplication.screens()
-        if not screens:
-            return None
-        return min(screens, key=lambda s: s.geometry().x())   # en soldaki monitör
+    def target_screen(self, anchor=None):
+        """Panonun açılacağı monitör: tıklanan nokta (çift tık), yoksa panonun şu anki monitörü
+        (F11 / pencere-tam ekran geçişi), yoksa HUD'un monitörü (kısayol, menü), yoksa farenin monitörü.
+        Sabit bir 'sol monitör' yoktur; negatif koordinatlı monitörler de aynı kuralla seçilir."""
+        if anchor is not None:
+            return screen_at(anchor)
+        for w in (self, self.hud):
+            try:
+                if w is not None and w.isVisible():
+                    return widget_screen(w)
+            except Exception:
+                pass
+        try:
+            from PySide6.QtGui import QCursor
+            return screen_at(QCursor.pos())
+        except Exception:
+            return QGuiApplication.primaryScreen()
 
     def _pref(self, key, default):
         try:
@@ -9857,36 +9921,58 @@ class FullscreenDash(QWidget):
                 pass
 
     def apply_window_mode(self):
-        """Odak / boyut ayarı değişince pencereyi yeni bayraklarla yeniden aç."""
+        """Odak / boyut ayarı değişince pencereyi yeni bayraklarla, bulunduğu monitörde yeniden aç."""
         vis = self.isVisible()
+        scr = self.target_screen() if vis else None   # bayraklar pencereyi gizlemeden önce
         if vis:
             self._save_geom()
         self._apply_flags()
         if vis:
-            self.open_on_left()
+            self.open_on_screen(scr)
 
-    def open_on_left(self):
-        scr = self.target_screen()
+    def _bind_screen(self, scr):
+        """Yerel pencereyi hedef monitöre bağla (tam ekran Qt'de pencerenin ekranında açılır)."""
+        try:
+            self.winId()                      # yerel pencere yoksa oluştur
+            wh = self.windowHandle()
+            if wh is not None and wh.screen() is not scr:
+                wh.setScreen(scr)
+        except Exception:
+            pass
+
+    def windowed_rect(self, scr):
+        """Pencere modunda açılacak dikdörtgen: kayıtlı konum bu monitördeyse aynen, değilse
+        boyutu korunup bu monitörün ortasına taşınır; her durumda monitörün kullanılabilir alanına sığar."""
+        area = rect_tuple(scr.availableGeometry())
+        rect = None
+        geo = self.hud.settings.value("dash_geom", None)
+        if geo is not None:
+            try:
+                if self.restoreGeometry(geo):
+                    rect = rect_tuple(self.geometry())
+            except Exception:
+                rect = None
+        if rect is None:
+            w = int(area[2] * 0.62)
+            h = int(w * 9 / 16)
+            rect = (area[0] + (area[2] - w) // 2, area[1] + (area[3] - h) // 2, w, h)
+        return fit_rect(rect, area)
+
+    def open_on_screen(self, scr=None, anchor=None):
+        """Panoyu seçilen (yoksa target_screen kuralıyla bulunan) monitörde tam ekran ya da pencere olarak aç."""
+        if scr is None:
+            scr = self.target_screen(anchor)
+        if scr is None:
+            scr = QGuiApplication.primaryScreen()
+        if self.isFullScreen() and widget_screen(self) is not scr:
+            self.showNormal()                 # başka monitörde tam ekransa önce bırak, sonra taşı
+        self._bind_screen(scr)
         if self.windowed:
-            restored = False
-            geo = self.hud.settings.value("dash_geom", None)
-            if geo is not None:
-                try:
-                    restored = bool(self.restoreGeometry(geo))
-                except Exception:
-                    restored = False
-            if not restored and scr is not None:
-                ag = scr.availableGeometry()
-                w = int(ag.width() * 0.62)
-                h = int(w * 9 / 16)
-                self.setGeometry(ag.x() + (ag.width() - w) // 2, ag.y() + (ag.height() - h) // 2, w, h)
+            self.setGeometry(*self.windowed_rect(scr))
             self.showNormal()
             self._windowed_now = True
         else:
-            if scr is not None:
-                self.setGeometry(scr.geometry())
-                if self.windowHandle() is not None:
-                    self.windowHandle().setScreen(scr)
+            self.setGeometry(scr.geometry())
             self.showFullScreen()
             self._windowed_now = False
         self.raise_()
@@ -10255,6 +10341,10 @@ class FullscreenDash(QWidget):
                               else ["Bahnschrift", *UI_FAMILIES])
                 if ui == "konsol":
                     f.setWeight(QFont.Weight.Bold)
+            elif ui == "analog":
+                # HUD'daki analog saatlerle aynı: iri değerler serif kadran yazısı, küçükler mono etiket
+                f.setFamilies(["Georgia", "Cambria", "DejaVu Serif", *UI_FAMILIES] if size >= 22
+                              else ["Consolas", "Cascadia Mono", "DejaVu Sans Mono", *UI_FAMILIES])
             elif ui == "serit":
                 f.setFamilies(SERIT_FAMILIES)
             self._font_cache[k] = f
@@ -10485,6 +10575,93 @@ class FullscreenDash(QWidget):
             self._text(p, QRectF(x, y + 84, w, 24), sub, 12, self.c_dim,
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, QFont.Weight.Bold)
 
+    @staticmethod
+    def fps_scale(fps):
+        """FPS göstergesinin tam ölçeği (en az 120, 60'ın katlarına yuvarlanır) ve doluluk yüzdesi."""
+        if fps is None:
+            return 120, None
+        fps = max(0.0, float(fps))
+        limit = max(120, int(math.ceil(fps / 60.0)) * 60)
+        return limit, 100.0 * fps / limit
+
+    def _fps_headline(self, p, r, fps, fps_txt, color):
+        """FPS kartının sol üstü: arayüze göre iri rakam, ibreli saat, nokta halkası, LED kanalı ya da şerit."""
+        ui = self.hud.ui
+        limit, pct = self.fps_scale(fps)
+        left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        center = Qt.AlignmentFlag.AlignCenter
+        if ui == "analog":
+            cx, cy, R = r.x() + 190, r.y() + 140, 84
+            instrument(p, cx, cy, R, pct, color, self.c_border)
+            self._text(p, QRectF(cx - R, cy + 6, 2 * R, 54), fps_txt, 42, self.c_text if fps is not None else self.c_dim,
+                       center)
+            self._text(p, QRectF(cx - R, cy - R * 0.5, 2 * R, 22), "FPS", 12, color, center, QFont.Weight.Bold)
+            for txt, x0 in (("0", cx - R * 0.94 - 30), (str(limit), cx + R * 0.94 - 30)):
+                self._text(p, QRectF(x0, cy + R * 0.34 + 4, 60, 20), txt, 11, self.c_dim, center, QFont.Weight.Bold)
+        elif ui == "radar":
+            cx, cy, R = r.x() + 190, r.y() + 134, 86
+            self._ring(p, cx, cy, R, pct, color, "", "")
+            self._text(p, QRectF(cx - R, cy - 40, 2 * R, 64), fps_txt, 48, self.c_text if fps is not None else self.c_dim,
+                       center)
+            self._text(p, QRectF(cx - R, cy + 26, 2 * R, 22), f"FPS / {limit}", 12, color, center, QFont.Weight.Bold)
+        elif ui == "studyo":
+            cx, cy, R = r.x() + 120, r.y() + 136, 80
+            self._ring(p, cx, cy, R, pct, color, "", "")
+            self._text(p, QRectF(r.x() + 196, cy - 62, 190, 90), fps_txt, 68, color, left)
+            self._text(p, QRectF(r.x() + 198, cy + 30, 190, 24), f"FPS  ·  ölçek {limit}", 13, self.c_dim, left,
+                       QFont.Weight.Bold)
+        elif ui == "serit":
+            cx, cy, R = r.x() + 190, r.y() + 164, 150
+            self._ring(p, cx, cy, R, pct, color, f"FPS  ·  ölçek {limit}", "")
+            self._text(p, QRectF(r.x() + 20, r.y() + 54, 360, 96), fps_txt, 78, color, left)
+        elif ui == "konsol":
+            self._text(p, QRectF(r.x() + 20, r.y() + 48, 360, 110), fps_txt, 84, color, left)
+            # son 30 değerin blok kıvılcım çizgisi (▁▂▃…█ gibi; yazı tipine bağlı kalmasın diye çizilir)
+            vals = [v for v in self.h_fps if v is not None][-30:]
+            area = QRectF(r.x() + 24, r.y() + 166, 350, 34)
+            if vals:
+                lo, hi = min(vals), max(vals)
+                span = (hi - lo) or 1.0
+                bw = area.width() / 30
+                for k, v in enumerate(vals):
+                    h = area.height() * (1 + 7 * (v - lo) / span) / 8
+                    p.fillRect(QRectF(area.x() + k * bw, area.bottom() - h, bw - 3, h), color)
+            else:
+                self._text(p, area, "> veri bekleniyor_", 16, self.c_dim, left, QFont.Weight.Bold)
+        else:
+            self._text(p, QRectF(r.x() + 20, r.y() + 44, 360, 170), fps_txt, 96, color, left)
+
+    def _vbar(self, p, r, pct, color):
+        """Dikey çubuk (çekirdek yükleri): arayüzün yatay çubuk dili dikey olarak çizilir."""
+        ui = self.hud.ui
+        v = max(0.0, min(100.0, float(pct or 0)))
+        if ui in ("konsol", "radar", "studyo", "serit"):
+            w, h = r.width(), r.height()
+            thick = min(w, 9.0) if ui == "radar" else w
+            p.save()
+            p.translate(r.x(), r.bottom())
+            p.rotate(-90)
+            self._bar(p, QRectF(0, (w - thick) / 2, h, thick), v, color)
+            p.restore()
+            return
+        p.setPen(Qt.PenStyle.NoPen)
+        fh = r.height() * v / 100.0
+        if ui == "analog":   # kare kadran çubuğu, ince çerçeve
+            p.setBrush(self.c_track)
+            p.drawRect(r)
+            if fh > 0.5:
+                p.fillRect(QRectF(r.x(), r.bottom() - fh, r.width(), fh), color)
+            p.setPen(QPen(self.c_border, 1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(r)
+            return
+        rad = min(5, r.width() / 2)
+        p.setBrush(self.c_track)
+        p.drawRoundedRect(r, rad, rad)
+        if fh > 0.5:
+            p.setBrush(color)
+            p.drawRoundedRect(QRectF(r.x(), r.bottom() - fh, r.width(), fh), rad, rad)
+
     def _row(self, p, x, y, w, label, value, vcolor=None):
         self._text(p, QRectF(x, y, w, 34), label, 13, self.c_dim, weight=QFont.Weight.Bold)
         self._text(p, QRectF(x, y, w, 34), value, 17, vcolor or self.c_text,
@@ -10496,30 +10673,86 @@ class FullscreenDash(QWidget):
         if len(pts) < 2 or n < 2:
             return
         span = max(1e-6, vmax - vmin)
+        ui = self.hud.ui
+        if fill and ui in ("konsol", "studyo"):
+            self._series_columns(p, r, values, vmin, vmax, color, ui)
+            return
 
         def xy(i, v):
             return QPointF(r.x() + r.width() * i / (n - 1),
                            r.bottom() - r.height() * (max(vmin, min(vmax, v)) - vmin) / span)
+        stepped = ui == "serit" or (ui == "konsol" and not fill)
         path = QPainterPath()
         path.moveTo(xy(*pts[0]))
         for i, v in pts[1:]:
-            path.lineTo(xy(i, v))
-        if fill:
+            q = xy(i, v)
+            if stepped:   # basamaklı çizgi: önce yatay, sonra dikey
+                path.lineTo(QPointF(q.x(), path.currentPosition().y()))
+            path.lineTo(q)
+        if fill and ui != "analog":
             area = QPainterPath(path)
             area.lineTo(QPointF(xy(*pts[-1]).x(), r.bottom()))
             area.lineTo(QPointF(xy(*pts[0]).x(), r.bottom()))
             area.closeSubpath()
-            g = QLinearGradient(0, r.y(), 0, r.bottom())
-            c1 = QColor(color); c1.setAlpha(90)
-            c2 = QColor(color); c2.setAlpha(0)
-            g.setColorAt(0.0, c1)
-            g.setColorAt(1.0, c2)
+            if ui == "serit":   # şerit: düz, yarı saydam bant dolgusu
+                fc = QColor(color); fc.setAlpha(55)
+                brush = QBrush(fc)
+            else:
+                g = QLinearGradient(0, r.y(), 0, r.bottom())
+                c1 = QColor(color); c1.setAlpha(60 if ui == "radar" else 90)
+                c2 = QColor(color); c2.setAlpha(0)
+                g.setColorAt(0.0, c1)
+                g.setColorAt(1.0, c2)
+                brush = QBrush(g)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(g))
+            p.setBrush(brush)
             p.drawPath(area)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        if ui == "analog":     # kadran kalemi: ince düz çizgi
+            p.setPen(QPen(color, max(1.0, width * 0.7), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                          Qt.PenJoinStyle.RoundJoin))
+        elif stepped:
+            p.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap, Qt.PenJoinStyle.MiterJoin))
+        else:
+            p.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.drawPath(path)
+        if ui == "radar":      # radar: çizgi üzerinde iz noktaları
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(color)
+            every = max(1, len(pts) // 24)
+            for i, v in pts[::every]:
+                p.drawEllipse(xy(i, v), width + 1.2, width + 1.2)
+
+    def _series_columns(self, p, r, values, vmin, vmax, color, ui):
+        """Konsol: blok sütunlar; Stüdyo: LED sütunları (yük grafiklerinde üst basamaklar amber / kırmızı)."""
+        n = len(values)
+        span = max(1e-6, vmax - vmin)
+        cols = max(2, min(n, int(r.width() / (7 if ui == "konsol" else 9))))
+        cw = r.width() / cols
+        cell = max(5.0, r.height() / 24.0)
+        cells = max(1, int(r.height() / cell))
+        load_scale = vmin == 0 and vmax == 100
+        dim = QColor(color); dim.setAlpha(150)
+        for c in range(cols):
+            chunk = [v for v in values[c * n // cols:(c + 1) * n // cols] if v is not None]
+            if not chunk:
+                continue
+            frac = max(0.0, min(1.0, (max(chunk) - vmin) / span))
+            x = r.x() + c * cw
+            if ui == "konsol":
+                h = r.height() * frac
+                if h >= 1:
+                    p.fillRect(QRectF(x, r.bottom() - h, max(1.0, cw - 2), h), dim)
+                    p.fillRect(QRectF(x, r.bottom() - h, max(1.0, cw - 2), min(2.0, h)), color)
+                continue
+            lit = int(round(cells * frac))
+            for k in range(lit):
+                f = k / cells
+                col = (color if not load_scale or f < 0.7 else
+                       QColor(STUDYO_LED_WARN) if f < 0.9 else QColor(STUDYO_LED_PEAK))
+                if k < lit - 1:   # gövde soluk, en üst LED tam parlak (tepe göstergesi gibi)
+                    col = QColor(col); col.setAlpha(95)
+                p.fillRect(QRectF(x, r.bottom() - (k + 1) * cell + 1, max(1.0, cw - 2), cell - 1.5), col)
 
     def _grid(self, p, r, steps, labels=None):
         p.setPen(QPen(self.c_grid, 1, Qt.PenStyle.DashLine))
@@ -10563,7 +10796,13 @@ class FullscreenDash(QWidget):
         self.c_card = card
         self.c_border = QColor(255, 255, 255, 26) if theme == "mica" else QColor(pal["border_strong"])
         self.c_track = QColor(255, 255, 255, 22) if theme == "mica" else QColor(pal["surface_hi"])
-        self.c_grid = QColor(255, 255, 255, 18)
+        if theme in ("mica", "klasik"):
+            self.c_grid = QColor(255, 255, 255, 18)
+        else:   # Edna / Kutup / Kehribar: ızgara ve ayraçlar temanın kendi çizgi renginde
+            self.c_grid = QColor(pal["border"]); self.c_grid.setAlpha(150)
+        # HUD başlığıyla aynı başlık tonu: Kutup / Kehribar "header" rengi, Edna KDE başlık mavisi
+        self.c_header = (QColor(pal["header"]) if theme in STUDIO and pal.get("header")
+                         else QColor(52, 68, 76) if theme == "edna" else None)
         warm = theme in ("edna", "mica") or theme in STUDIO
 
         p = QPainter(self)
@@ -10587,6 +10826,13 @@ class FullscreenDash(QWidget):
         glow.setColorAt(0.0, gc)
         glow.setColorAt(1.0, QColor(0, 0, 0, 0))
         p.fillRect(0, 0, W, H, QBrush(glow))
+        if self.c_header is not None and not glass:
+            # Stüdyo temaları: karşı köşede temanın başlık renginde ikinci ışıma (HUD zemini gibi iki tonlu)
+            glow2 = QRadialGradient(QPointF(W * 0.9, H * 0.95), W * 0.7)
+            hc = QColor(self.c_header); hc.setAlpha(150 if theme in STUDIO else 70)
+            glow2.setColorAt(0.0, hc)
+            glow2.setColorAt(1.0, QColor(0, 0, 0, 0))
+            p.fillRect(0, 0, W, H, QBrush(glow2))
 
         # 1920x1080 mantıksal tuval, ortalanmış ölçek
         sc = min(W / self.BASE_W, H / self.BASE_H)
@@ -10606,8 +10852,7 @@ class FullscreenDash(QWidget):
         game = t.game_name or ""
         self._card(p, r, "FPS", game.upper()[:40] if game else "OYUN BEKLENİYOR")
         fps_txt = f"{t.fps}" if t.fps is not None else "—"
-        self._text(p, QRectF(r.x() + 20, r.y() + 44, 360, 170), fps_txt, 96, acc if t.fps is not None else self.c_dim,
-                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._fps_headline(p, r, t.fps, fps_txt, acc if t.fps is not None else self.c_dim)
         cx = r.x() + 400
         stats = [("1% LOW", _num(t.fps_low)), ("ORTALAMA", _num(t.fps_avg)),
                  ("FRAMETIME", _num(t.frametime_ms, 1, " ms")), ("TAKILMA", f"{t.stutters}")]
@@ -10686,13 +10931,7 @@ class FullscreenDash(QWidget):
             by, bh = area.y() + 26, area.height() - 26
             for k, ld in enumerate(cores):
                 bx = area.x() + k * (bw + gap)
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(self.c_track)
-                p.drawRoundedRect(QRectF(bx, by, bw, bh), min(5, bw / 2), min(5, bw / 2))
-                fh = bh * max(0.0, min(100.0, float(ld or 0))) / 100.0
-                if fh > 0.5:
-                    p.setBrush(tier_color(ld or 0, sec, warm))
-                    p.drawRoundedRect(QRectF(bx, by + bh - fh, bw, fh), min(5, bw / 2), min(5, bw / 2))
+                self._vbar(p, QRectF(bx, by, bw, bh), ld, tier_color(ld or 0, sec, warm))
 
         # ---------------- Geçmiş grafikleri ----------------
         r = QRectF(28, 684, 420, 320)
@@ -10822,7 +11061,10 @@ class FullscreenDash(QWidget):
             hint = (f"{mod}+R: ölçümü sıfırla  ·  {mod}+D: pano  ·  {mod}+K: test kaydı  ·  Ctrl+Shift+R: HUD  ·  "
                     "Esc / çift tık: kapat  ·  F11: pencere  ·  programa sağ tık: görev  ·  "
                     "GPU kartı: sürükle, çift tık ilk açı")
-            self._text(p, QRectF(28, 1020, 1320, 40), hint, 11, self.c_dim, weight=QFont.Weight.DemiBold)
+            hs = 11  # eş aralıklı yazı tipli arayüzlerde (Konsol) satır sığana kadar küçülür
+            while hs > 8 and QFontMetricsF(self._font(hs, QFont.Weight.DemiBold)).horizontalAdvance(hint) > 1320:
+                hs -= 1
+            self._text(p, QRectF(28, 1020, 1320, 40), hint, hs, self.c_dim, weight=QFont.Weight.DemiBold)
         if hud.sync is not None:
             try:
                 st = hud.sync.status_text()
@@ -10885,7 +11127,22 @@ class FullscreenDash(QWidget):
         now = datetime.datetime.now()
         acc, white, dim = self.c_accent, self.c_text, self.c_dim
         r = QRectF(28, 24, 1864, 100)
-        self._card(p, r)
+        hc = getattr(self, "c_header", None)
+        if hc is not None:
+            # HUD başlık şeridiyle aynı: soldan temanın başlık renginden kart rengine yatay geçiş
+            card = self.c_card
+            g = QLinearGradient(r.x(), 0, r.right(), 0)
+            h0 = QColor(hc); h0.setAlpha(card.alpha())
+            g.setColorAt(0.0, h0)
+            g.setColorAt(0.55, card)
+            g.setColorAt(1.0, card)
+            self.c_card = QBrush(g)
+            try:
+                self._card(p, r)
+            finally:
+                self.c_card = card
+        else:
+            self._card(p, r)
         # marka
         self._text(p, QRectF(56, 34, 520, 50), "RAVEN WATCH", 30, acc)
         pc = t.cfg.get("ad") or t.cfg.get("kimlik") or ""

@@ -5,7 +5,9 @@ Oyun oynarken canlı **FPS, 1% / 0.1% low, frametime, GPU / CPU / RAM** değerle
 - **Linux** (CachyOS / Arch tabanlı, AMD · NVIDIA · Intel): FPS için [MangoHud](https://github.com/flightlessmango/MangoHud) kayıtları, sensörler için `/sys` ve `/proc`.
 - **Windows 10/11** (NVIDIA / Intel / AMD): FPS için Intel'in [PresentMon](https://github.com/GameTechDev/PresentMon)'u, sensörler için `psutil`, `nvidia-smi` ve WMI.
 
-> **Sürüm** `v0.6.11` · Windows’ta Ctrl+Shift+R için panel kodu önceden yüklenir. Panel kapalıyken ek bellek kullanır ancak sensörler ve FPS kaydı açılmaz. Hızlı kapatıp açma sırasında önceki oturumun kapanması beklenir.
+> **Sürüm** `v0.6.12` · Tam ekran pano, küçük panelin bulunduğu monitörde açılır. Görünüm menüsündeki arayüz ve renk seçimleri büyük panoya da yansır.
+
+> `v0.6.11` · Windows’ta Ctrl+Shift+R için panel kodu önceden yüklenir. Panel kapalıyken ek bellek kullanır ancak sensörler ve FPS kaydı açılmaz. Hızlı kapatıp açma sırasında önceki oturumun kapanması beklenir.
 
 > `v0.6.10` · Sağ tık → **Görünüm** ile yedi arayüzden birini seçin. Stüdyo ve Şerit, hem panelde hem tam ekranda çalışır. Renk temasını ve vurguyu önizleyin, ardından **Uygula** ile kaydedin. **Vazgeç** eski ayarları korur.
 
